@@ -21,13 +21,14 @@ MEMORY
 	   allowing initialized sections to be placed there). Infact we dump all
 	   sections to ram. */
 
-	ram (rwxai) : ORIGIN = 0x00000000, LENGTH = 0x400000
+	/* L2 PRIV1 (FC code bank). tb_pulp boots core at 0x1C008080. */
+	ram (rwxai) : ORIGIN = 0x1C008000, LENGTH = 0x78000
 }
 
 SECTIONS
 {
   /* we want a fixed entry point */
-  PROVIDE(__boot_address = 0x80);
+  PROVIDE(__boot_address = 0x1C008080);
 
   /* stack and heap related settings */
   __stack_size = DEFINED(__stack_size) ? __stack_size : 0x400;

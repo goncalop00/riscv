@@ -1,0 +1,210 @@
+# vsim -64 -c -modelsimini ../../../../sim/modelsim.ini -L tb_lib -L pulp_lib -L vip_lib -L tech_cells_generic_lib -L common_cells_lib -L register_interface_lib -L axi_lib -L cluster_interconnect_lib -L adv_dbg_if_lib -L jtag_pulp_lib -L riscv_lib -L riscv_dbg_lib -L pulp_soc_lib -L pulp_cluster_lib -voptargs="+acc" tb_lib.tb_pulp "+firmware=custom/se_smoke.hex" -do "run -all; quit" 
+# Start time: 04:33:01 on Apr 28,2026
+# Loading /tmp/g@g-Vivobook-ASUSLaptop-M1502IA-M1502IA_dpi_1706516/linux_x86_64_gcc-13/export_tramp.so
+# ** Note: (vsim-3812) Design is being optimized...
+# ** Warning: (vopt-10587) Some optimizations are turned off because the +acc switch is in effect. This will cause your simulation to run slowly. Please use -access/-debug to maintain needed visibility. The +acc switch would be deprecated in a future release.
+# ** Warning: (vopt-10017) vopt and vlog detected inconsistent ordering of options -L axi_lib and -L riscv_dbg_lib for design-unit 'pulp_soc'. vopt will ignore the ordering that was given to vlog.
+# ** Warning: (vopt-10017) vopt and vlog detected inconsistent ordering of options -L axi_lib and -L riscv_dbg_lib for design-unit 'pkg_soc_interconnect'. vopt will ignore the ordering that was given to vlog.
+# ** Warning: (vopt-10016) Option '-L ibex_lib' was detected by vlog for design-unit 'APB_BUS', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10017) vopt and vlog detected inconsistent ordering of options -L axi_lib and -L riscv_dbg_lib for design-unit 'l2_ram_multi_bank'. vopt will ignore the ordering that was given to vlog.
+# ** Warning: (vopt-10017) vopt and vlog detected inconsistent ordering of options -L axi_lib and -L riscv_dbg_lib for design-unit 'boot_rom'. vopt will ignore the ordering that was given to vlog.
+# ** Warning: (vopt-10017) vopt and vlog detected inconsistent ordering of options -L axi_lib and -L riscv_dbg_lib for design-unit 'soc_peripherals'. vopt will ignore the ordering that was given to vlog.
+# ** Warning: (vopt-10017) vopt and vlog detected inconsistent ordering of options -L axi_lib and -L riscv_dbg_lib for design-unit 'periph_bus_wrap'. vopt will ignore the ordering that was given to vlog.
+# ** Warning: (vopt-10017) vopt and vlog detected inconsistent ordering of options -L axi_lib and -L riscv_dbg_lib for design-unit 'soc_event_generator'. vopt will ignore the ordering that was given to vlog.
+# ** Warning: (vopt-10017) vopt and vlog detected inconsistent ordering of options -L axi_lib and -L riscv_dbg_lib for design-unit 'soc_event_arbiter'. vopt will ignore the ordering that was given to vlog.
+# ** Warning: (vopt-10016) Option '-L ibex_lib' was detected by vlog for design-unit 'fc_subsystem', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10017) vopt and vlog detected inconsistent ordering of options -L axi_lib and -L riscv_dbg_lib for design-unit 'soc_clk_rst_gen'. vopt will ignore the ordering that was given to vlog.
+# ** Warning: (vopt-10017) vopt and vlog detected inconsistent ordering of options -L axi_lib and -L riscv_dbg_lib for design-unit 'soc_interconnect_wrap'. vopt will ignore the ordering that was given to vlog.
+# ** Warning: (vopt-10017) vopt and vlog detected inconsistent ordering of options -L axi_lib and -L riscv_dbg_lib for design-unit 'axi64_2_lint32_wrap'. vopt will ignore the ordering that was given to vlog.
+# ** Warning: (vopt-10017) vopt and vlog detected inconsistent ordering of options -L axi_lib and -L riscv_dbg_lib for design-unit 'soc_interconnect'. vopt will ignore the ordering that was given to vlog.
+# ** Warning: (vopt-10017) vopt and vlog detected inconsistent ordering of options -L axi_lib and -L riscv_dbg_lib for design-unit 'interleaved_crossbar'. vopt will ignore the ordering that was given to vlog.
+# ** Warning: (vopt-10017) vopt and vlog detected inconsistent ordering of options -L axi_lib and -L riscv_dbg_lib for design-unit 'contiguous_crossbar'. vopt will ignore the ordering that was given to vlog.
+# ** Warning: (vopt-10017) vopt and vlog detected inconsistent ordering of options -L axi_lib and -L riscv_dbg_lib for design-unit 'tcdm_error_slave'. vopt will ignore the ordering that was given to vlog.
+# ** Warning: (vopt-10017) vopt and vlog detected inconsistent ordering of options -L axi_lib and -L riscv_dbg_lib for design-unit 'lint_jtag_wrap'. vopt will ignore the ordering that was given to vlog.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'pulp_cluster', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L hci_lib' was detected by vlog for design-unit 'pulp_cluster', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'pulp_cluster_sv_unit', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L hci_lib' was detected by vlog for design-unit 'pulp_cluster_sv_unit', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'pulp_cluster_package', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L hci_lib' was detected by vlog for design-unit 'pulp_cluster_package', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L hwpe_stream_lib' was detected by vlog for design-unit 'hci_package', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'cluster_bus_wrap', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L hci_lib' was detected by vlog for design-unit 'cluster_bus_wrap', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'axi2mem_wrap', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L hci_lib' was detected by vlog for design-unit 'axi2mem_wrap', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'axi2per_wrap', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L hci_lib' was detected by vlog for design-unit 'axi2per_wrap', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'per_demux_wrap', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L hci_lib' was detected by vlog for design-unit 'per_demux_wrap', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'per2axi_wrap', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L hci_lib' was detected by vlog for design-unit 'per2axi_wrap', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'cluster_interconnect_wrap', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L hci_lib' was detected by vlog for design-unit 'cluster_interconnect_wrap', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'cluster_interconnect_wrap_sv_unit', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L hci_lib' was detected by vlog for design-unit 'cluster_interconnect_wrap_sv_unit', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'xbar_pe_wrap', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L hci_lib' was detected by vlog for design-unit 'xbar_pe_wrap', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'dmac_wrap', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L hci_lib' was detected by vlog for design-unit 'dmac_wrap', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'cluster_peripherals', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L hci_lib' was detected by vlog for design-unit 'cluster_peripherals', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'cluster_peripherals_sv_unit', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L hci_lib' was detected by vlog for design-unit 'cluster_peripherals_sv_unit', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'cluster_timer_wrap', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L hci_lib' was detected by vlog for design-unit 'cluster_timer_wrap', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'tcdm_banks_wrap', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L hci_lib' was detected by vlog for design-unit 'tcdm_banks_wrap', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'cluster_clock_gate', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L hci_lib' was detected by vlog for design-unit 'cluster_clock_gate', but was not detected by vopt. The vlog option will be ignored.
+# ** Error: ../../../pulp_soc/rtl/pulp_soc/periph_bus_wrap.sv(104): Module 'apb_node_wrap' is not defined.
+#  For instance 'apb_node_wrap_i' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i.soc_peripherals_i.periph_bus_i'
+# ** Error: ../../../pulp_soc/rtl/udma_subsystem/udma_subsystem.sv(321): Module 'udma_core' is not defined.
+#  For instance 'i_udmacore' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i.soc_peripherals_i.i_udma'
+# ** Error: ../../../pulp_soc/rtl/udma_subsystem/udma_subsystem.sv(698): Module 'udma_sdio_top' is not defined.
+#  For instance 'i_sdio' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i.soc_peripherals_i.i_udma'
+# ** Error: ../../../pulp_soc/rtl/udma_subsystem/udma_subsystem.sv(767): Module 'udma_i2s_top' is not defined.
+#  For instance 'i_i2s_udma' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i.soc_peripherals_i.i_udma'
+# ** Error: ../../../pulp_soc/rtl/udma_subsystem/udma_subsystem.sv(845): Module 'camera_if' is not defined.
+#  For instance 'i_camera_if' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i.soc_peripherals_i.i_udma'
+# ** Error: ../../../pulp_soc/rtl/udma_subsystem/udma_subsystem.sv(899): Module 'udma_filter' is not defined.
+#  For instance 'i_filter' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i.soc_peripherals_i.i_udma'
+# ** Error: ../../../pulp_soc/rtl/udma_subsystem/udma_subsystem.sv(990): Module 'udma_hyper_top' is not defined.
+#  For instance 'i_hyper' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i.soc_peripherals_i.i_udma'
+# ** Error: ../../../pulp_soc/rtl/pulp_soc/soc_peripherals.sv(306): Module 'apb_fll_if' is not defined.
+#  For instance 'apb_fll_if_i' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i.soc_peripherals_i'
+# ** Error: ../../../pulp_soc/rtl/pulp_soc/soc_peripherals.sv(365): Module 'apb_gpio' is not defined.
+#  For instance 'i_apb_gpio' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i.soc_peripherals_i'
+# ** Error: ../../../pulp_soc/rtl/pulp_soc/soc_peripherals.sv(553): Module 'apb_adv_timer' is not defined.
+#  For instance 'i_apb_adv_timer' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i.soc_peripherals_i'
+# ** Error: ../../../pulp_soc/rtl/pulp_soc/soc_peripherals.sv(626): Module 'apb_timer_unit' is not defined.
+#  For instance 'i_apb_timer_unit' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i.soc_peripherals_i'
+# ** Error: ../../../pulp_soc/rtl/fc/fc_subsystem.sv(280): Module 'apb_interrupt_cntrl' is not defined.
+#  For instance 'fc_eu_i' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i.fc_subsystem_i'
+# ** Error: ../../../pulp_soc/rtl/pulp_soc/soc_clk_rst_gen.sv(76): Module 'gf22_FLL' is not defined.
+#  For instance 'i_fll_soc' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i.i_clk_rst_gen'
+# ** Error: ../../../pulp_soc/rtl/pulp_soc/soc_clk_rst_gen.sv(99): Module 'gf22_FLL' is not defined.
+#  For instance 'i_fll_per' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i.i_clk_rst_gen'
+# ** Error: ../../../pulp_soc/rtl/pulp_soc/soc_clk_rst_gen.sv(121): Module 'gf22_FLL' is not defined.
+#  For instance 'i_fll_cluster' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i.i_clk_rst_gen'
+# ** Error: ../../../pulp_soc/rtl/pulp_soc/axi64_2_lint32_wrap.sv(63): Module 'axi64_2_lint32' is not defined.
+#  For instance 'axi64_2_lint32_i' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i.i_soc_interconnect_wrap.i_axi64_to_lint32'
+# ** Error: ../../../pulp_soc/rtl/pulp_soc/pulp_soc.sv(377): Module 'FLL_BUS' is not defined.
+#  For instance 's_soc_fll_master' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i'
+# ** Error: ../../../pulp_soc/rtl/pulp_soc/pulp_soc.sv(379): Module 'FLL_BUS' is not defined.
+#  For instance 's_per_fll_master' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i'
+# ** Error: ../../../pulp_soc/rtl/pulp_soc/pulp_soc.sv(381): Module 'FLL_BUS' is not defined.
+#  For instance 's_cluster_fll_master' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i'
+# ** Error: ../../../pulp_soc/rtl/pulp_soc/pulp_soc.sv(981): Module 'apb2per' is not defined.
+#  For instance 'apb2per_newdebug_i' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i'
+# ** Error: ../../../pulp_cluster/rtl/axi2mem_wrap.sv(66): Module 'axi2mem' is not defined.
+#  For instance 'axi2mem_i' at path 'tb_pulp.i_dut.cluster_domain_i.cluster_i.axi2mem_wrap_i'
+# ** Error: ../../../pulp_cluster/rtl/axi2per_wrap.sv(47): Module 'axi2per' is not defined.
+#  For instance 'axi2per_i' at path 'tb_pulp.i_dut.cluster_domain_i.cluster_i.axi2per_wrap_i'
+# ** Error: ../../../pulp_cluster/rtl/per2axi_wrap.sv(48): Module 'per2axi' is not defined.
+#  For instance 'per2axi_i' at path 'tb_pulp.i_dut.cluster_domain_i.cluster_i.per2axi_wrap_i'
+# ** Error: ../../../pulp_cluster/rtl/dmac_wrap.sv(172): Module 'mchan' is not defined.
+#  For instance 'mchan_i' at path 'tb_pulp.i_dut.cluster_domain_i.cluster_i.dmac_wrap_i'
+# ** Error: ../../../pulp_cluster/rtl/cluster_timer_wrap.sv(41): Module 'timer_unit' is not defined.
+#  For instance 'timer_unit_i' at path 'tb_pulp.i_dut.cluster_domain_i.cluster_i.cluster_peripherals_i.cluster_timer_wrap_i'
+# ** Error: ../../../pulp_cluster/rtl/cluster_peripherals.sv(183): Module 'cluster_control_unit' is not defined.
+#  For instance 'cluster_control_unit_i' at path 'tb_pulp.i_dut.cluster_domain_i.cluster_i.cluster_peripherals_i'
+# ** Error: ../../../pulp_cluster/rtl/cluster_peripherals.sv(262): Module 'event_unit_top' is not defined.
+#  For instance 'event_unit_flex_i' at path 'tb_pulp.i_dut.cluster_domain_i.cluster_i.cluster_peripherals_i'
+# ** Error: ../../../pulp_cluster/rtl/cluster_peripherals.sv(307): Module 'hier_icache_ctrl_unit_wrap' is not defined.
+#  For instance 'icache_ctrl_unit_i' at path 'tb_pulp.i_dut.cluster_domain_i.cluster_i.cluster_peripherals_i'
+# ** Error: ../../../pulp_cluster/rtl/pulp_cluster.sv(761): Module 'se_top_wrap' is not defined.
+#  For instance 'se_top_wrap_i' at path 'tb_pulp.i_dut.cluster_domain_i.cluster_i'
+# ** Error: ../../../pulp_cluster/rtl/pulp_cluster.sv(1050): Module 'shared_fpu_cluster' is not defined.
+#  For instance 'i_shared_fpu_cluster' at path 'tb_pulp.i_dut.cluster_domain_i.cluster_i'
+# ** Error: ../../../pulp_cluster/rtl/pulp_cluster.sv(1135): Module 'icache_hier_top' is not defined.
+#  For instance 'icache_top_i' at path 'tb_pulp.i_dut.cluster_domain_i.cluster_i'
+# ** Warning: (vopt-10017) vopt and vlog detected inconsistent ordering of options -L axi_lib and -L riscv_dbg_lib for design-unit 'soc_event_queue'. vopt will ignore the ordering that was given to vlog.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_core', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_core_sv_unit', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'apu_core_package', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_defines', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_if_stage', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_if_stage_sv_unit', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_hwloop_controller', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_compressed_decoder', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_compressed_decoder_sv_unit', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_id_stage', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_id_stage_sv_unit', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_decoder', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_decoder_sv_unit', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_controller', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_controller_sv_unit', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_int_controller', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_int_controller_sv_unit', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_hwloop_regs', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_ex_stage', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_ex_stage_sv_unit', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_alu', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_alu_sv_unit', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'alu_popcnt', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'alu_ff', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_mult', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_mult_sv_unit', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_load_store_unit', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_cs_registers', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_cs_registers_sv_unit', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_tracer_defines', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L ibex_lib' was detected by vlog for design-unit 'fc_hwpe', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10017) vopt and vlog detected inconsistent ordering of options -L axi_lib and -L riscv_dbg_lib for design-unit 'tcdm_demux'. vopt will ignore the ordering that was given to vlog.
+# ** Warning: (vopt-10017) vopt and vlog detected inconsistent ordering of options -L axi_lib and -L riscv_dbg_lib for design-unit 'lint2axi_wrap'. vopt will ignore the ordering that was given to vlog.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'core_region', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L hci_lib' was detected by vlog for design-unit 'core_region', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'core_demux', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L hci_lib' was detected by vlog for design-unit 'core_demux', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'periph_FIFO', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L hci_lib' was detected by vlog for design-unit 'periph_FIFO', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'periph_demux', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L hci_lib' was detected by vlog for design-unit 'periph_demux', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'hwpe_subsystem', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L hci_lib' was detected by vlog for design-unit 'hwpe_subsystem', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'hwpe_subsystem_sv_unit', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L hci_lib' was detected by vlog for design-unit 'hwpe_subsystem_sv_unit', but was not detected by vopt. The vlog option will be ignored.
+# ** Error: ../../../pulp_soc/rtl/udma_subsystem/udma_subsystem.sv(448): Module 'udma_uart_top' is not defined.
+#  For instance 'i_uart' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i.soc_peripherals_i.i_udma.i_uart_gen'
+# ** Error: ../../../pulp_soc/rtl/udma_subsystem/udma_subsystem.sv(518): Module 'udma_spim_top' is not defined.
+#  For instance 'i_spim' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i.soc_peripherals_i.i_udma.i_spim_gen'
+# ** Error: ../../../pulp_soc/rtl/udma_subsystem/udma_subsystem.sv(620): Module 'udma_i2c_top' is not defined.
+#  For instance 'i_i2c' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i.soc_peripherals_i.i_udma.i_i2c_gen'
+# ** Error: ../../../pulp_soc/rtl/udma_subsystem/udma_subsystem.sv(620): Module 'udma_i2c_top' is not defined.
+#  For instance 'i_i2c' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i.soc_peripherals_i.i_udma.i_i2c_gen'
+# ** Error: ../../../pulp_soc/rtl/fc/fc_hwpe.sv(55): Module 'apb2per' is not defined.
+#  For instance 'i_apb2per' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i.fc_subsystem_i.fc_hwpe_gen.i_fc_hwpe'
+# ** Error: ../../../pulp_soc/rtl/fc/fc_hwpe.sv(79): Module 'mac_top_wrap' is not defined.
+#  For instance 'i_mac_top_wrap' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i.fc_subsystem_i.fc_hwpe_gen.i_fc_hwpe'
+# ** Error: ../../../pulp_soc/rtl/pulp_soc/lint_2_axi_wrap.sv(54): Module 'lint_2_axi' is not defined.
+#  For instance 'i_lint_2_axi' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i.i_soc_interconnect_wrap.i_soc_interconnect.gen_tcdm_2_axi_bridge[0].i_lint2axi_bridge'
+# ** Error: ../../../pulp_cluster/rtl/cluster_interconnect_wrap.sv(84): Module 'hci_interconnect' is not defined.
+#  For instance 'i_hci_interconnect' at path 'tb_pulp.i_dut.cluster_domain_i.cluster_i.cluster_interconnect_wrap_i'
+# ** Error: ../../../pulp_cluster/rtl/hwpe_subsystem.sv(39): Module 'hwpe_ctrl_intf_periph' is not defined.
+#  For instance 'periph' at path 'tb_pulp.i_dut.cluster_domain_i.cluster_i.hwpe_gen.hwpe_subsystem_i'
+# ** Error: ../../../pulp_cluster/rtl/pulp_cluster.sv(348): Module 'hci_core_intf' is not defined.
+#  For instance 's_hci_ext' at path 'tb_pulp.i_dut.cluster_domain_i.cluster_i'
+# ** Error: ../../../pulp_cluster/rtl/pulp_cluster.sv(363): Module 'hci_core_intf' is not defined.
+#  For instance 's_hci_dma' at path 'tb_pulp.i_dut.cluster_domain_i.cluster_i'
+# ** Error: ../../../pulp_cluster/rtl/pulp_cluster.sv(380): Module 'hci_core_intf' is not defined.
+#  For instance 's_hci_hwpe' at path 'tb_pulp.i_dut.cluster_domain_i.cluster_i'
+# ** Error: ../../../pulp_cluster/rtl/pulp_cluster.sv(387): Module 'hci_core_intf' is not defined.
+#  For instance 's_hci_core' at path 'tb_pulp.i_dut.cluster_domain_i.cluster_i'
+# ** Error: ../../../pulp_cluster/rtl/pulp_cluster.sv(451): Module 'hci_mem_intf' is not defined.
+#  For instance 's_tcdm_bus_sram' at path 'tb_pulp.i_dut.cluster_domain_i.cluster_i'
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_prefetch_buffer', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_fetch_fifo', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_alu_div', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_apu_disp', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_apu_disp_sv_unit', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_pmp', but was not detected by vopt. The vlog option will be ignored.
+# ** Warning: (vopt-10016) Option '-L fpnew_lib' was detected by vlog for design-unit 'riscv_pmp_sv_unit', but was not detected by vopt. The vlog option will be ignored.
+# ** Error: ../../rtl/riscv_ex_stage.sv(459): Module 'fpnew_top' is not defined.
+#  For instance 'i_fpnew_bulk' at path 'tb_pulp.i_dut.soc_domain_i.pulp_soc_i.fc_subsystem_i.FC_CORE.lFC_CORE.ex_stage_i.genblk1'
+# ** Error: ../../../pulp_cluster/rtl/hwpe_subsystem.sv(65): Module 'datamover_top' is not defined.
+#  For instance 'hwpe_top_wrap_i' at path 'tb_pulp.i_dut.cluster_domain_i.cluster_i.hwpe_gen.hwpe_subsystem_i'
+# Optimization failed
+# ** Note: (vsim-12126) Error and warning message counts have been restored: Errors=47, Warnings=107.
+# Error loading design
+# End time: 04:33:02 on Apr 28,2026, Elapsed time: 0:00:01
+# Errors: 47, Warnings: 107

@@ -1,0 +1,61 @@
+# se_smoke target
+#
+# Usage:
+#   make -f Makefile.se_smoke all
+#   make -f Makefile.se_smoke sim
+#
+# Assumes this file lives in the same directory as the existing tb/core
+# Makefile and the custom/ sources.
+
+RISCV ?= ~/.riscv
+RISCV_PREFIX ?= $(RISCV)/bin/riscv32-unknown-elf-
+CC      = $(RISCV_PREFIX)gcc
+OBJCOPY = $(RISCV_PREFIX)objcopy
+SIM_DIR ?= ../../../../sim
+MODELSIMINI ?= $(SIM_DIR)/modelsim.ini
+VSIM    ?= vsim
+VSIM_PATH ?= $(SIM_DIR)
+SVLIB   ?= ../rtl/tb/remote_bitbang/librbs
+
+ARCH    = rv32imc
+CFLAGS  = -march=$(ARCH) -O1 -g -nostdlib -static \
+          -ffreestanding -Wall -Wno-unused-function
+
+INCS    = -I$(RISCV)/riscv32-unknown-elf/include
+LIBS    = -L$(RISCV)/riscv32-unknown-elf/lib -lc -lm -lgcc
+
+SRCS    = custom/crt0.S       \
+          custom/vectors.S     \
+          custom/syscalls.c    \
+          custom/se_smoke.c
+
+LDSCRIPT = custom/link.ld
+
+ELF     = custom/se_smoke.elf
+HEX     = custom/se_smoke.hex
+
+.PHONY: all sim clean_smoke
+
+all: $(HEX)
+
+$(ELF): $(SRCS) $(LDSCRIPT)
+	$(CC) $(CFLAGS) $(INCS) -T $(LDSCRIPT) -o $@ $(SRCS) $(LIBS)
+
+$(HEX): $(ELF)
+	$(OBJCOPY) -O verilog $< $@
+
+sim: $(HEX)
+	cd $(SIM_DIR) && mkdir -p vectors && \
+	python3 ../pulp-runtime/bin/stim_utils.py --binary=$(abspath $(ELF)) --vectors=$(abspath $(SIM_DIR))/vectors/stim.txt && \
+	SALT_LICENSE_SERVER=1717@giotto.fe.up.pt $(VSIM) -64 -c vopt_tb \
+	     -L models_lib -L vip_lib \
+	     -suppress vsim-3009 -suppress vsim-8683 \
+	     +UVM_NO_RELNOTES -stats -t ps \
+	     -sv_lib $(SVLIB) \
+	     +stimuli=$(abspath $(SIM_DIR))/vectors/stim.txt \
+	     -do "set StdArithNoWarnings 1; set NumericStdNoWarnings 1" \
+	     -do "run -all" \
+	     -do "quit -code [examine -radix decimal sim:/tb_pulp/exit_status]"
+
+clean_smoke:
+	rm -f $(ELF) $(HEX)
