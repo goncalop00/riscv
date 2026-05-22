@@ -64,6 +64,17 @@ parameter OPCODE_PULP_OP    = 7'h5b;
 parameter OPCODE_VECOP      = 7'h57;
 parameter OPCODE_HWLOOP     = 7'h7b;
 
+// Streaming-engine custom instructions (share OPCODE_HWLOOP major opcode;
+// HWLOOP uses funct3 = 000..101, so 110/111 are free).
+//   stream.pop   rd, sid     funct3=110   sid in instr[22:20]
+//   stream.push  rs1, sid    funct3=111   sid in instr[22:20]
+// stream_op_ex_o[1:0] in the pipeline: 00=none, 01=pop, 10=push
+parameter STREAM_FUNCT3_POP  = 3'b110;
+parameter STREAM_FUNCT3_PUSH = 3'b111;
+parameter STREAM_OP_NONE     = 2'b00;
+parameter STREAM_OP_POP      = 2'b01;
+parameter STREAM_OP_PUSH     = 2'b10;
+
 parameter REGC_S1   = 2'b10;
 parameter REGC_S4   = 2'b00;
 parameter REGC_RD   = 2'b01;

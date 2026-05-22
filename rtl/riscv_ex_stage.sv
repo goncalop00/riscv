@@ -160,6 +160,20 @@ module riscv_ex_stage
   input  logic        lsu_ready_ex_i, // EX part of LSU is done
   input  logic        lsu_err_i,
 
+  // Streaming-engine custom (from ID/EX pipeline regs)
+  input  logic [1:0]  stream_op_i,        // STREAM_OP_NONE/POP/PUSH
+  input  logic [2:0]  stream_sid_i,       // stream id
+
+  // Streaming-engine handshake (to/from external SE block)
+  output logic        stream_pop_req_o,
+  output logic [2:0]  stream_pop_sid_o,
+  input  logic [31:0] stream_pop_data_i,
+  input  logic        stream_pop_valid_i,
+  output logic        stream_push_req_o,
+  output logic [2:0]  stream_push_sid_o,
+  output logic [31:0] stream_push_data_o,
+  input  logic        stream_push_ready_i,
+
   output logic        ex_ready_o, // EX stage ready for new data
   output logic        ex_valid_o, // EX stage gets new data
   input  logic        wb_ready_i  // WB stage ready for new data
@@ -179,6 +193,36 @@ module riscv_ex_stage
   logic           mult_ready;
   logic           fpu_ready;
   logic           fpu_valid;
+
+  // Streaming-engine handshake
+  logic           stream_pop_active;
+  logic           stream_push_active;
+  logic           stream_busy;
+  logic           stream_done;
+  assign stream_pop_active  = (stream_op_i == STREAM_OP_POP);
+  assign stream_push_active = (stream_op_i == STREAM_OP_PUSH);
+  assign stream_busy = (stream_pop_active  & ~stream_pop_valid_i)
+                     | (stream_push_active & ~stream_push_ready_i);
+  assign stream_done = (stream_pop_active  &  stream_pop_valid_i)
+                     | (stream_push_active &  stream_push_ready_i);
+
+  assign stream_pop_req_o   = stream_pop_active;
+  assign stream_pop_sid_o   = stream_sid_i;
+  assign stream_push_req_o  = stream_push_active;
+  assign stream_push_sid_o  = stream_sid_i;
+  assign stream_push_data_o = alu_operand_a_i;
+
+  // // DIAGNOSTIC: print first 30 cycles when stream.pop is in EX
+  // int unsigned _diag_cnt;
+  // initial _diag_cnt = 0;
+  // always @(posedge clk) begin
+  //   if (stream_pop_active && _diag_cnt < 30) begin
+  //     _diag_cnt = _diag_cnt + 1;
+  //     $display("[EX_DIAG %0t] pop_active=1 pop_valid_i=%b stream_busy=%b ex_ready_o=%b wb_ready_i=%b sid=%03b",
+  //              $time, stream_pop_valid_i, stream_busy, ex_ready_o,
+  //              wb_ready_i, stream_sid_i);
+  //   end
+  // end
 
 
   // APU signals
@@ -210,6 +254,13 @@ module riscv_ex_stage
       if(regfile_alu_we_i & ~apu_en_i) begin
         wb_contention = 1'b1;
       end
+    end else if (stream_pop_active) begin
+      // stream.pop: gate WB by pop_valid_i so the regfile latches the SE
+      // word exactly on the cycle ex_ready_o pulses; held instruction keeps
+      // regfile_alu_we_i high while waiting (otherwise we'd corrupt rd).
+      regfile_alu_we_fw_o    = regfile_alu_we_i & stream_pop_valid_i;
+      regfile_alu_waddr_fw_o = regfile_alu_waddr_i;
+      regfile_alu_wdata_fw_o = stream_pop_data_i;
     end else begin
       regfile_alu_we_fw_o      = regfile_alu_we_i & ~apu_en_i; // private fpu incomplete?
       regfile_alu_waddr_fw_o   = regfile_alu_waddr_i;
@@ -553,9 +604,12 @@ module riscv_ex_stage
   // As valid always goes to the right and ready to the left, and we are able
   // to finish branches without going to the WB stage, ex_valid does not
   // depend on ex_ready.
+  // stream_busy stalls EX while a pop/push is waiting on the SE; stream_done
+  // qualifies ex_valid_o so the pipeline retires the instruction on completion.
   assign ex_ready_o = (~apu_stall & alu_ready & mult_ready & lsu_ready_ex_i
-                       & wb_ready_i & ~wb_contention & fpu_ready) | (branch_in_ex_i);
-  assign ex_valid_o = (apu_valid | alu_en_i | mult_en_i | csr_access_i | lsu_en_i)
+                       & wb_ready_i & ~wb_contention & fpu_ready & ~stream_busy)
+                      | (branch_in_ex_i);
+  assign ex_valid_o = (apu_valid | alu_en_i | mult_en_i | csr_access_i | lsu_en_i | stream_done)
                        & (alu_ready & mult_ready & lsu_ready_ex_i & wb_ready_i);
 
 endmodule

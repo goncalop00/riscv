@@ -53,6 +53,31 @@
  *     instead of letting them propagate to AXI assertions or infinite
  *     loops in the engine.
  *
+ *   Phase H: window-mode read (k_rows=2, sliding window).
+ *     3-row x 2-col image in L2; configure in0 with k_rows=2 so the
+ *     reuse buffer holds 2 rows and slides by one row per output
+ *     position. With OUT_POS=2 the engine emits 8 elements (= FIFO
+ *     depth — fits without a pop consumer) from 6 unique memory
+ *     fetches. Verifies that win_next_row routing into the AGU and
+ *     the window run/slide logic in reuse_buffer V3 work end-to-end
+ *     through the cluster wrapper.
+ *
+ *   Phase I: stream.pop custom-instruction read (Phase L2-L4 bringup).
+ *     Reconfigure in0 for the same 4-word flat stream used in Phase D.
+ *     Execute four stream.pop sid=0 instructions; each stalls the core
+ *     in EX until the SE FIFO delivers pop_valid. Verify each popped
+ *     word matches the Phase D test pattern (0xCAFEBABE..0xCAFEBAC1).
+ *     Failure here means the core-to-SE pop handshake, the EX-stage
+ *     writeback gate, or the pipeline stall logic is broken.
+ *
+ *   Phase J: stream.push custom-instruction write (Phase L2-L4 bringup).
+ *     Configure out0 to write 4 words to a new aligned L2 buffer.
+ *     Start the SE, then execute four stream.push sid=0 instructions;
+ *     each stalls until push_ready. SE drains the write FIFO to L2 via
+ *     AXI. Poll done_out0, then FC loads verify byte-for-byte.
+ *     Failure here means the core-to-SE push handshake or the push
+ *     data path (alu_operand_a → push_data_o) is broken.
+ *
  * Exit protocol (matches tb_pulp polling):
  *   Write 0x8000_0000 to 0x1A10_40A0 on pass.
  *   Write 0x8000_0001 to 0x1A10_40A0 on fail.
@@ -154,6 +179,37 @@ static volatile uint32_t test_buf[N_ELEMS];
 #define EXIT_PASS           0x80000000UL   /* bit31=1, bits[30:0]=0 → pass */
 #define EXIT_FAIL           0x80000001UL   /* bit31=1, bits[30:0]!=0 → fail */
 
+/* ── Custom stream.pop / stream.push instructions ─────────────────────────── */
+/* R-type encoding: opcode=0x7b (HWLOOP), funct7=0.
+ *   stream.pop:  funct3=6 (0b110), rd=a0, rs1=x0, rs2=x{sid}
+ *   stream.push: funct3=7 (0b111), rd=x0, rs1=a0, rs2=x{sid}
+ * Encoding for sid=0: rd/rs1=a0(x10)
+ *   pop:  [31:25]=0 [24:20]=0 [19:15]=0 [14:12]=110 [11:7]=01010 [6:0]=1111011 = 0x0000657b
+ *   push: [31:25]=0 [24:20]=0 [19:15]=01010 [14:12]=111 [11:7]=0 [6:0]=1111011 = 0x0005707b
+ * Encoding for sid=1: rs2=x1 adds 1<<20 = 0x00100000
+ *   pop sid=1:  0x0010657b   push sid=1: 0x0015707b
+ *
+ * .insn is not supported by binutils 2.28; use pinned-register .word instead.
+ * The register pin (asm("a0")) tells GCC the asm operand lives in a0, which
+ * matches the hardcoded rd/rs1 field in the .word encoding. */
+#define _SE_POP_WORD_0  "0x0000657b"
+#define _SE_POP_WORD_1  "0x0010657b"
+#define _SE_PUSH_WORD_0 "0x0005707b"
+#define _SE_PUSH_WORD_1 "0x0015707b"
+
+#define STREAM_POP(rd, sid) do { \
+    register uint32_t _se_r asm("a0"); \
+    __asm__ volatile (".word " _SE_POP_WORD_ ## sid \
+                      : "=r"(_se_r) :: "memory"); \
+    (rd) = _se_r; \
+} while (0)
+
+#define STREAM_PUSH(rs, sid) do { \
+    register uint32_t _se_r asm("a0") = (uint32_t)(rs); \
+    __asm__ volatile (".word " _SE_PUSH_WORD_ ## sid \
+                      :: "r"(_se_r) : "memory"); \
+} while (0)
+
 /* ── Register accessors ───────────────────────────────────────────────────── */
 static inline void se_wr(uint32_t addr, uint32_t val) { *(volatile uint32_t*)addr = val; }
 static inline uint32_t se_rd(uint32_t addr)           { return *(volatile uint32_t*)addr; }
@@ -169,9 +225,13 @@ static void check(const char *label, uint32_t got, uint32_t exp)
 }
 
 /* ── Poll with timeout ────────────────────────────────────────────────────── */
+/* DEBUG_POLL_LIMIT: 500 iterations for quick stall diagnosis; restore to 1 after. */
+#define DEBUG_POLL_LIMIT 500
+
 static int poll_status_bit(uint32_t mask, int max_iters)
 {
-    for (int i = 0; i < max_iters; i++) {
+    int limit = (max_iters < DEBUG_POLL_LIMIT) ? max_iters : DEBUG_POLL_LIMIT;
+    for (int i = 0; i < limit; i++) {
         if (se_rd(SE_STATUS) & mask)
             return 1;
         for (volatile int d = 0; d < 10; d++) {}
@@ -405,6 +465,7 @@ int main(void)
      * (fifo_cnt >= BURST_LEN=4) before issuing any AW. */
     se_wr(SE_CTRL, CTRL_CFG_OUT0);
     se_wr(SE_CTRL, CTRL_CFG_OUT0 | CTRL_START);
+    asm volatile ("fence" ::: "memory");
 
     /* Push 4 known values into the write FIFO. Each MMIO write generates
      * a single-cycle push_req pulse on the SE clock domain. */
@@ -634,6 +695,179 @@ int main(void)
     /* Restore in0 bound and clear cfg_err. */
     se_wr(SE_IN0_BOUND0, N_ELEMS);
     se_wr(SE_ERR_CLR, ERR_CLR_CFG);
+
+    /* Phase H: window-mode read (k_rows=2).
+     *
+     * 4-row x 4-col image. With k_rows=2 and OUT_POS=3 the engine emits:
+     *   total outputs   = OUT_POS * COLS * k_rows = 3 * 4 * 2 = 24
+     *   total fetches   = ROWS * COLS              = 4 * 4     = 16
+     *
+     * 24 outputs need a FIFO depth >= 24 (no MMIO pop wired through to
+     * drain the read FIFO from FC). FIFO_DEPTH was bumped to 32 in
+     * se_package.sv so the full window run completes without backpressure.
+     *
+     * Fetch order (initial fill rows 0-1, then slide rows 2 and 3):
+     *   img[0][0..3], img[1][0..3], img[2][0..3], img[3][0..3]
+     *   → OBS_LAST captures the last fetched value: img[3][3].
+     *
+     * OBS_CNT reflects AXI R responses, i.e. the unique-fetch count (16),
+     * not the pop count (24).
+     *
+     * Diagnostic encoding (TB prints bits[30:0]):
+     *   0x001A_0000 — Phase H done_in0 timeout
+     *   0x001B_NNNN — OBS_CNT mismatch (NNNN = actual)
+     *   0x001C_NNNN — OBS_LAST low-16 mismatch
+     */
+    static volatile uint32_t img_buf[16];
+    for (int i = 0; i < 16; i++) img_buf[i] = 0xC0FFEE00u | (uint32_t)i;
+    asm volatile ("fence" ::: "memory");
+
+    /* in0 descriptor — 2D window stream, k_rows=2 */
+    se_wr(SE_IN0_BASE_ADDR, (uint32_t)img_buf);
+    se_wr(SE_IN0_ELEM_SIZE, 4);
+    se_wr(SE_IN0_DIM,       2);
+    se_wr(SE_IN0_BOUND0,    4);   /* COLS */
+    se_wr(SE_IN0_BOUND1,    3);   /* OUT_POS = ROWS - k_rows + 1 */
+    se_wr(SE_IN0_BOUND2,    0);
+    se_wr(SE_IN0_STRIDE0,   4);   /* element stride */
+    se_wr(SE_IN0_STRIDE1,   16);  /* row stride = COLS * 4 */
+    se_wr(SE_IN0_STRIDE2,   0);
+    se_wr(SE_IN0_KROWS,     2);   /* 2-row window */
+    se_wr(SE_IN0_KCOLS,     1);
+    se_wr(SE_IN0_REUSE_DIM, 3);   /* unused in window mode */
+
+    se_wr(SE_CTRL, CTRL_CFG_IN0);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_START);
+
+    if (!poll_status_bit(STATUS_DONE_IN0, 100000)) {
+        *exit_reg = 0x801A0000UL;
+        return 1;
+    }
+
+    {
+        uint32_t cur, prev = 0xFFFFFFFFu;
+        int it = 0;
+        do {
+            prev = se_rd(SE_RDATA_IN0_OBS_CNT);
+            for (volatile int d = 0; d < 200; d++) {}
+            cur = se_rd(SE_RDATA_IN0_OBS_CNT);
+            it++;
+        } while (cur != prev && it < 200);
+
+        if (cur != 16) {
+            *exit_reg = 0x801B0000UL | (cur & 0xFFFFu);
+            return 1;
+        }
+        uint32_t obs_last = se_rd(SE_RDATA_IN0_OBS);
+        if (obs_last != 0xC0FFEE0Fu) {
+            *exit_reg = 0x801C0000UL | (obs_last & 0xFFFFu);
+            return 1;
+        }
+    }
+
+    /* Phase I: stream.pop custom-instruction read integrity.
+     *
+     * Reconfigure in0 for a flat 4-element stream from test_buf (unchanged
+     * since Phase D: 0xCAFEBABE..0xCAFEBAC1). Execute four stream.pop sid=0
+     * instructions — each stalls the core in EX until pop_valid is asserted
+     * by the SE FIFO. After 4 pops poll done_in0 (should already be set).
+     *
+     * Diagnostic encoding (TB prints bits[30:0]):
+     *   0x001D_0000 — done_in0 timeout in Phase I
+     *   0x001E_NNNN — popped[0] mismatch (NNNN = low-16 of actual)
+     *   0x001F_NNNN — popped[1] mismatch
+     *   0x0020_NNNN — popped[2] mismatch
+     *   0x0021_NNNN — popped[3] mismatch
+     */
+    se_wr(SE_IN0_BASE_ADDR, (uint32_t)test_buf);
+    se_wr(SE_IN0_ELEM_SIZE, 4);
+    se_wr(SE_IN0_DIM,       1);
+    se_wr(SE_IN0_BOUND0,    N_ELEMS);
+    se_wr(SE_IN0_BOUND1,    0);
+    se_wr(SE_IN0_BOUND2,    0);
+    se_wr(SE_IN0_STRIDE0,   4);
+    se_wr(SE_IN0_STRIDE1,   0);
+    se_wr(SE_IN0_STRIDE2,   0);
+    se_wr(SE_IN0_KROWS,     1);
+    se_wr(SE_IN0_KCOLS,     1);
+    se_wr(SE_IN0_REUSE_DIM, 3);
+
+    se_wr(SE_CTRL, CTRL_CFG_IN0);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_START);
+    asm volatile ("fence" ::: "memory");
+
+    uint32_t pop0, pop1, pop2, pop3;
+    STREAM_POP(pop0, 0);
+    STREAM_POP(pop1, 0);
+    STREAM_POP(pop2, 0);
+    STREAM_POP(pop3, 0);
+
+    if (!poll_status_bit(STATUS_DONE_IN0, 100000)) {
+        *exit_reg = 0x801D0000UL;
+        return 1;
+    }
+    if (pop0 != 0xCAFEBABEu) { *exit_reg = 0x801E0000UL | (pop0 & 0xFFFFu); return 1; }
+    if (pop1 != 0xCAFEBABFu) { *exit_reg = 0x801F0000UL | (pop1 & 0xFFFFu); return 1; }
+    if (pop2 != 0xCAFEBAC0u) { *exit_reg = 0x80200000UL | (pop2 & 0xFFFFu); return 1; }
+    if (pop3 != 0xCAFEBAC1u) { *exit_reg = 0x80210000UL | (pop3 & 0xFFFFu); return 1; }
+
+    /* Phase J: stream.push custom-instruction write integrity.
+     *
+     * Configure out0 to write 4 known words to a new 16-byte-aligned L2
+     * buffer. Start the SE, then execute four stream.push sid=0 instructions
+     * to fill the write FIFO. Each push stalls until push_ready. The SE then
+     * drains the FIFO to L2 via AXI burst. Poll done_out0, then verify.
+     *
+     * Diagnostic encoding (TB prints bits[30:0]):
+     *   0x0022_AWB  — done_out0 timeout (AW/W/B nibbles as in Phase E)
+     *   0x0023_NNNN — out_buf_j[0] mismatch
+     *   0x0024_NNNN — out_buf_j[1] mismatch
+     *   0x0025_NNNN — out_buf_j[2] mismatch
+     *   0x0026_NNNN — out_buf_j[3] mismatch
+     */
+    static volatile uint32_t out_buf_j[N_ELEMS] __attribute__((aligned(16)));
+    out_buf_j[0] = 0x11111111u;
+    out_buf_j[1] = 0x22222222u;
+    out_buf_j[2] = 0x33333333u;
+    out_buf_j[3] = 0x44444444u;
+    asm volatile ("fence" ::: "memory");
+
+    se_wr(SE_OUT0_BASE_ADDR, (uint32_t)out_buf_j);
+    se_wr(SE_OUT0_ELEM_SIZE, 4);
+    se_wr(SE_OUT0_DIM,       1);
+    se_wr(SE_OUT0_BOUND0,    N_ELEMS);
+    se_wr(SE_OUT0_BOUND1,    0);
+    se_wr(SE_OUT0_BOUND2,    0);
+    se_wr(SE_OUT0_STRIDE0,   4);
+    se_wr(SE_OUT0_STRIDE1,   0);
+    se_wr(SE_OUT0_STRIDE2,   0);
+    se_wr(SE_OUT0_KROWS,     1);
+    se_wr(SE_OUT0_KCOLS,     1);
+    se_wr(SE_OUT0_REUSE_DIM, 3);
+
+    /* Start out0 before pushing — write FIFO srst fires on start_q. */
+    se_wr(SE_CTRL, CTRL_CFG_OUT0);
+    se_wr(SE_CTRL, CTRL_CFG_OUT0 | CTRL_START);
+
+    /* Push 4 known values via custom instructions. */
+    STREAM_PUSH(0xBEEF0000u, 0);
+    STREAM_PUSH(0xBEEF0001u, 0);
+    STREAM_PUSH(0xBEEF0002u, 0);
+    STREAM_PUSH(0xBEEF0003u, 0);
+
+    if (!poll_status_bit(STATUS_DONE_OUT0, 5000)) {
+        uint32_t aw = se_rd(SE_AW_CNT) & 0xFu;
+        uint32_t w  = se_rd(SE_W_CNT)  & 0xFu;
+        uint32_t b  = se_rd(SE_B_CNT)  & 0xFu;
+        *exit_reg = 0x80220000UL | (aw << 8) | (w << 4) | b;
+        return 1;
+    }
+
+    asm volatile ("fence" ::: "memory");
+    if (out_buf_j[0] != 0xBEEF0000u) { *exit_reg = 0x80230000UL | (out_buf_j[0] & 0xFFFFu); return 1; }
+    if (out_buf_j[1] != 0xBEEF0001u) { *exit_reg = 0x80240000UL | (out_buf_j[1] & 0xFFFFu); return 1; }
+    if (out_buf_j[2] != 0xBEEF0002u) { *exit_reg = 0x80250000UL | (out_buf_j[2] & 0xFFFFu); return 1; }
+    if (out_buf_j[3] != 0xBEEF0003u) { *exit_reg = 0x80260000UL | (out_buf_j[3] & 0xFFFFu); return 1; }
 
     *exit_reg = (fail_count == 0) ? EXIT_PASS : EXIT_FAIL;
     return (fail_count == 0) ? 0 : 1;

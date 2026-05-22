@@ -189,6 +189,10 @@ module riscv_id_stage
     output logic [N_HWLP-1:0] [31:0] hwlp_end_o,
     output logic [N_HWLP-1:0] [31:0] hwlp_cnt_o,
 
+    // streaming-engine pipeline registers to EX
+    output logic [1:0]               stream_op_ex_o,
+    output logic [2:0]               stream_sid_ex_o,
+
     // hwloop signals from CS register
     input  logic   [N_HWLP_BITS-1:0] csr_hwlp_regid_i,
     input  logic               [2:0] csr_hwlp_we_i,
@@ -270,6 +274,9 @@ module riscv_id_stage
   logic        branch_taken_ex;
   logic [1:0]  jump_in_id;
   logic [1:0]  jump_in_dec;
+
+  logic [1:0]  stream_op_id;
+  logic [2:0]  stream_sid_id;
 
   logic        misaligned_stall;
   logic        jr_stall;
@@ -1138,6 +1145,10 @@ module riscv_id_stage
     .hwloop_start_mux_sel_o          ( hwloop_start_mux_sel      ),
     .hwloop_cnt_mux_sel_o            ( hwloop_cnt_mux_sel        ),
 
+    // streaming-engine custom
+    .stream_op_o                     ( stream_op_id              ),
+    .stream_sid_o                    ( stream_sid_id             ),
+
     // jump/branches
     .jump_in_dec_o                   ( jump_in_dec               ),
     .jump_in_id_o                    ( jump_in_id                ),
@@ -1471,6 +1482,9 @@ module riscv_id_stage
 
       branch_in_ex_o              <= 1'b0;
 
+      stream_op_ex_o              <= STREAM_OP_NONE;
+      stream_sid_ex_o             <= 3'b000;
+
     end
     else if (data_misaligned_i) begin
       // misaligned data access case
@@ -1585,6 +1599,9 @@ module riscv_id_stage
         end
 
         branch_in_ex_o              <= jump_in_id == BRANCH_COND;
+
+        stream_op_ex_o              <= stream_op_id;
+        stream_sid_ex_o             <= stream_sid_id;
       end else if(ex_ready_i) begin
         // EX stage is ready but we don't have a new instruction for it,
         // so we set all write enables to 0, but unstall the pipe
@@ -1610,6 +1627,8 @@ module riscv_id_stage
         mult_en_ex_o                <= 1'b0;
 
         alu_en_ex_o                 <= 1'b1;
+
+        stream_op_ex_o              <= STREAM_OP_NONE;
 
       end else if (csr_access_ex_o) begin
        //In the EX stage there was a CSR access, to avoid multiple

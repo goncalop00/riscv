@@ -149,6 +149,10 @@ module riscv_decoder
   output logic        hwloop_start_mux_sel_o,  // selects hwloop start address input
   output logic        hwloop_cnt_mux_sel_o,    // selects hwloop counter input
 
+  // streaming-engine custom (stream.pop / stream.push)
+  output logic [1:0]  stream_op_o,             // STREAM_OP_NONE/POP/PUSH
+  output logic [2:0]  stream_sid_o,            // stream id (instr[22:20])
+
   // jump/branches
   output logic [1:0]  jump_in_dec_o,           // jump_in_id without deassert
   output logic [1:0]  jump_in_id_o,            // jump is being calculated in ALU
@@ -179,6 +183,7 @@ module riscv_decoder
   logic       regfile_alu_we;
   logic       data_req;
   logic [2:0] hwloop_we;
+  logic [1:0] stream_op;
   logic       csr_illegal;
   logic [1:0] jump_in_id;
 
@@ -257,6 +262,9 @@ module riscv_decoder
     hwloop_target_mux_sel_o     = 1'b0;
     hwloop_start_mux_sel_o      = 1'b0;
     hwloop_cnt_mux_sel_o        = 1'b0;
+
+    stream_op                   = STREAM_OP_NONE;
+    stream_sid_o                = 3'b000;
 
     csr_access_o                = 1'b0;
     csr_status_o                = 1'b0;
@@ -2419,6 +2427,25 @@ module riscv_decoder
             hwloop_cnt_mux_sel_o    = 1'b0;
           end
 
+          STREAM_FUNCT3_POP: begin
+            // stream.pop rd, sid — read from SE FIFO into rd; sid in instr[22:20].
+            // Writeback enabled; EX stage muxes pop_data over alu_result.
+            alu_en_o       = 1'b0;
+            regfile_alu_we = 1'b1;
+            stream_op      = STREAM_OP_POP;
+            stream_sid_o   = instr_rdata_i[22:20];
+          end
+
+          STREAM_FUNCT3_PUSH: begin
+            // stream.push rs1, sid — write rs1 to SE FIFO; sid in instr[22:20].
+            // No writeback (regfile_alu_we=0). alu_en stays 1 so the ID/EX
+            // pipeline latches alu_operand_a_ex_o (rs1) for use as push_data;
+            // the resulting alu_result is muxed away in EX writeback.
+            rega_used_o    = 1'b1;
+            stream_op      = STREAM_OP_PUSH;
+            stream_sid_o   = instr_rdata_i[22:20];
+          end
+
           default: begin
             illegal_insn_o = 1'b1;
           end
@@ -2468,6 +2495,7 @@ module riscv_decoder
   assign regfile_alu_we_o  = (deassert_we_i) ? 1'b0          : regfile_alu_we;
   assign data_req_o        = (deassert_we_i) ? 1'b0          : data_req;
   assign hwloop_we_o       = (deassert_we_i) ? 3'b0          : hwloop_we;
+  assign stream_op_o       = (deassert_we_i) ? STREAM_OP_NONE: stream_op;
   assign csr_op_o          = (deassert_we_i) ? CSR_OP_NONE   : csr_op;
   assign jump_in_id_o      = (deassert_we_i) ? BRANCH_NONE   : jump_in_id;
 

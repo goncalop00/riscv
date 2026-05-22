@@ -122,6 +122,16 @@ module riscv_core
   input  logic        fetch_enable_i,
   output logic        core_busy_o,
 
+  // Streaming-engine custom-instruction handshake (stream.pop / stream.push)
+  output logic        stream_pop_req_o,
+  output logic [2:0]  stream_pop_sid_o,
+  input  logic [31:0] stream_pop_data_i,
+  input  logic        stream_pop_valid_i,
+  output logic        stream_push_req_o,
+  output logic [2:0]  stream_push_sid_o,
+  output logic [31:0] stream_push_data_o,
+  input  logic        stream_push_ready_i,
+
   input  logic [N_EXT_PERF_COUNTERS-1:0] ext_perf_counters_i
 );
 
@@ -241,6 +251,10 @@ module riscv_core
   logic [5:0]  regfile_alu_waddr_fw;
   logic        regfile_alu_we_fw;
   logic [31:0] regfile_alu_wdata_fw;
+
+  // Streaming-engine custom (ID/EX pipe carriers)
+  logic [1:0]  stream_op_ex;
+  logic [2:0]  stream_sid_ex;
 
   // CSR control
   logic        csr_access_ex;
@@ -688,6 +702,10 @@ module riscv_core
     .hwlp_end_o                   ( hwlp_end             ),
     .hwlp_cnt_o                   ( hwlp_cnt             ),
 
+    // streaming-engine ID/EX pipeline regs
+    .stream_op_ex_o               ( stream_op_ex         ),
+    .stream_sid_ex_o              ( stream_sid_ex        ),
+
     // hardware loop signals from CSR
     .csr_hwlp_regid_i             ( csr_hwlp_regid       ),
     .csr_hwlp_we_i                ( csr_hwlp_we          ),
@@ -875,10 +893,35 @@ module riscv_core
     .lsu_ready_ex_i             ( lsu_ready_ex                 ),
     .lsu_err_i                  ( data_err_pmp                 ),
 
+    // streaming-engine custom (from ID/EX pipe)
+    .stream_op_i                ( stream_op_ex                 ),
+    .stream_sid_i               ( stream_sid_ex                ),
+
+    // streaming-engine handshake (to/from external SE block)
+    .stream_pop_req_o           ( stream_pop_req_o             ),
+    .stream_pop_sid_o           ( stream_pop_sid_o             ),
+    .stream_pop_data_i          ( stream_pop_data_i            ),
+    .stream_pop_valid_i         ( stream_pop_valid_i           ),
+    .stream_push_req_o          ( stream_push_req_o            ),
+    .stream_push_sid_o          ( stream_push_sid_o            ),
+    .stream_push_data_o         ( stream_push_data_o           ),
+    .stream_push_ready_i        ( stream_push_ready_i          ),
+
     .ex_ready_o                 ( ex_ready                     ),
     .ex_valid_o                 ( ex_valid                     ),
     .wb_ready_i                 ( lsu_ready_wb                 )
   );
+
+    // // TEMPORARY DIAGNOSTIC: observe top-level stream handshake inside riscv_core
+    // int unsigned _rc_diag_cnt = 0;
+    // initial _rc_diag_cnt = 0;
+    // always @(posedge clk_i) begin
+    //   if ((stream_pop_req_o === 1'b1) && (_rc_diag_cnt < 64)) begin
+    //     _rc_diag_cnt = _rc_diag_cnt + 1;
+    //     $display("[RC_DIAG %0t] stream_pop_req_o=%b stream_pop_valid_i=%b sid=%03b", $time, stream_pop_req_o, stream_pop_valid_i, stream_pop_sid_o);
+    //   end
+    // end
+
 
 
   ////////////////////////////////////////////////////////////////////////////////////////

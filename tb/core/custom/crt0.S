@@ -15,6 +15,11 @@
 .type _start, @function
 
 _start:
+/* In a multi-core cluster all cores boot at the same address.
+ * Only core 0 (mhartid == 0) runs the firmware; others wait forever. */
+	csrr  t0, mhartid
+	bnez  t0, _secondary_wait
+
 /* initialize global pointer */
 .option push
 .option norelax
@@ -49,6 +54,10 @@ _start:
 	tail exit
 
 .size  _start, .-_start
+
+_secondary_wait:
+	wfi
+	j _secondary_wait
 
 .global _init
 .type   _init, @function
