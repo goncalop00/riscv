@@ -642,8 +642,8 @@ static void do_2mm(void)
  *      N elements per output ROW (i index), then computes N-2 cells.      *
  * ══════════════════════════════════════════════════════════════════════ */
 #ifdef BENCH_JAC2D
-#define J2_N      30
-#define J2_T      20
+#define J2_N      30  /* PolyBench-MINI */
+#define J2_T      20  /* PolyBench-MINI */
 
 static float j2_A[J2_N * J2_N];
 static float j2_B[J2_N * J2_N];
@@ -678,39 +678,68 @@ static void j2_baseline(void)
 }
 
 /* One pass: src → dst, 5-point stencil over interior cells.
- * Full descriptor rewrite each pass — see j1_se_pass comment. */
-static int j2_se_pass(const float *src, float *dst)
+ *
+ * The SE descriptor (dim, bounds, strides, k_rows/k_cols, reuse_dim) is
+ * identical for every pass — only base_addr alternates between A and B.
+ * After the first j2_se_full_pass primes the descriptor, subsequent
+ * passes call j2_se_fast_pass which only rewrites base_addr and re-issues
+ * CTRL_START. The reuse_buffer counters reset on start (rtl/read/
+ * reuse_buffer.sv:200-208) and the FSM re-enters ACTIVE from DONE
+ * (rtl/read/read_stream_fsm.sv:53), so a 2-write re-arm replaces the
+ * ~8-write full reconfigure.
+ */
+static inline void j2_stencil_compute(const float *src_unused, float *dst,
+                                      float buf[3][J2_N])
 {
+    (void)src_unused;
     const float fifth = 1.0f / 5.0f;
+    f2u_t v;
+    for (int i = 1; i < J2_N - 1; i++) {
+        for (int r = 0; r < 3; r++)
+            for (int j = 0; j < J2_N; j++) {
+                STREAM_POP_0(v.u);
+                buf[r][j] = v.f;
+            }
+        for (int j = 1; j < J2_N - 1; j++)
+            dst[i * J2_N + j] = (buf[0][j] + buf[2][j]
+                               + buf[1][j-1] + buf[1][j+1]
+                               + buf[1][j]) * fifth;
+    }
+}
+
+static int j2_se_full_pass(const float *src, float *dst)
+{
     static float buf[3][J2_N];
     cfg_in0((uint32_t)src, 2, J2_N, J2_N - 2, 0,
                               4, J2_N * 4, 0,
                               3, 1, MAX_DIM);
     se_wr(SE_CTRL, CTRL_CFG_IN0);
     se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_START);
+    j2_stencil_compute(src, dst, buf);
+    return wait_done(STATUS_DONE_IN0);
+}
 
-    f2u_t v;
-    for (int i = 1; i < J2_N - 1; i++) {
-        /* Pop the three rows the window emits for this output row. */
-        for (int r = 0; r < 3; r++)
-            for (int j = 0; j < J2_N; j++) {
-                STREAM_POP_0(v.u);
-                buf[r][j] = v.f;
-            }
-        /* Compute the N-2 interior cells using rows {i-1, i, i+1}. */
-        for (int j = 1; j < J2_N - 1; j++)
-            dst[i * J2_N + j] = (buf[0][j] + buf[2][j]
-                               + buf[1][j-1] + buf[1][j+1]
-                               + buf[1][j]) * fifth;
-    }
+/* Soft restart: only base_addr changes between passes. ~6 fewer MMIO
+ * writes per re-arm (40 re-arms × ~6 writes ≈ 240 instructions saved). */
+static int j2_se_fast_pass(const float *src, float *dst)
+{
+    static float buf[3][J2_N];
+    se_wr(SE_IN0_BASE_ADDR, (uint32_t)src);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_START);
+    j2_stencil_compute(src, dst, buf);
     return wait_done(STATUS_DONE_IN0);
 }
 
 static int j2_se(void)
 {
-    for (int t = 0; t < J2_T; t++) {
-        if (j2_se_pass(j2_A, j2_B)) return 1;
-        if (j2_se_pass(j2_B, j2_A)) return 2;
+    /* Prime the descriptor and run the first pass the long way. */
+    if (j2_se_full_pass(j2_A, j2_B)) return 1;
+    if (j2_se_fast_pass(j2_B, j2_A)) return 2;
+    /* Subsequent T-1 timesteps reuse the descriptor — only base_addr
+     * gets rewritten between passes. */
+    for (int t = 1; t < J2_T; t++) {
+        if (j2_se_fast_pass(j2_A, j2_B)) return 1;
+        if (j2_se_fast_pass(j2_B, j2_A)) return 2;
     }
     return 0;
 }
