@@ -869,6 +869,194 @@ int main(void)
     if (out_buf_j[2] != 0xBEEF0002u) { *exit_reg = 0x80250000UL | (out_buf_j[2] & 0xFFFFu); return 1; }
     if (out_buf_j[3] != 0xBEEF0003u) { *exit_reg = 0x80260000UL | (out_buf_j[3] & 0xFFFFu); return 1; }
 
+    /* Phase K: concurrent stream.pop + stream.push (Bug B reproducer).
+     *
+     * Phases I (pop only) and J (push only) both pass; Phase F passed with
+     * all three streams concurrent BUT push driven by MMIO. This phase
+     * exercises the path that has historically hung: in0 read AND out0
+     * write configured simultaneously, with the kernel inner-loop driving
+     * BOTH pop and push through the custom-instruction path.
+     *
+     * Test: stream test_buf[0..3] (pattern from Phase D) through in0,
+     * pipe each popped word straight to out_buf_k via stream.push.
+     *
+     * Expected: out_buf_k mirrors test_buf (0xCAFEBABE..0xCAFEBAC1) and
+     * both done_in0 and done_out0 fire.
+     *
+     * Exit code encoding:
+     *   0x8027_00SS   timeout — SS = STATUS[7:0] at giveup (bits 0..2 are
+     *                            done_in0/in1/out0; bit 8 is busy; etc.)
+     *   0x80280000..0x802B0000 | low16 — out_buf_k[i] mismatch
+     */
+    static volatile uint32_t out_buf_k[N_ELEMS] __attribute__((aligned(16)));
+    out_buf_k[0] = 0;
+    out_buf_k[1] = 0;
+    out_buf_k[2] = 0;
+    out_buf_k[3] = 0;
+    asm volatile ("fence" ::: "memory");
+
+    /* Refresh in0 descriptor (test_buf still holds 0xCAFEBABE..C1) */
+    se_wr(SE_IN0_BASE_ADDR, (uint32_t)test_buf);
+    se_wr(SE_IN0_ELEM_SIZE, 4);
+    se_wr(SE_IN0_DIM,       1);
+    se_wr(SE_IN0_BOUND0,    N_ELEMS);
+    se_wr(SE_IN0_BOUND1,    0);
+    se_wr(SE_IN0_BOUND2,    0);
+    se_wr(SE_IN0_STRIDE0,   4);
+    se_wr(SE_IN0_STRIDE1,   0);
+    se_wr(SE_IN0_STRIDE2,   0);
+    se_wr(SE_IN0_KROWS,     1);
+    se_wr(SE_IN0_KCOLS,     1);
+    se_wr(SE_IN0_REUSE_DIM, 3);
+
+    /* Refresh out0 descriptor pointing at the new buffer */
+    se_wr(SE_OUT0_BASE_ADDR, (uint32_t)out_buf_k);
+    se_wr(SE_OUT0_ELEM_SIZE, 4);
+    se_wr(SE_OUT0_DIM,       1);
+    se_wr(SE_OUT0_BOUND0,    N_ELEMS);
+    se_wr(SE_OUT0_BOUND1,    0);
+    se_wr(SE_OUT0_BOUND2,    0);
+    se_wr(SE_OUT0_STRIDE0,   4);
+    se_wr(SE_OUT0_STRIDE1,   0);
+    se_wr(SE_OUT0_STRIDE2,   0);
+    se_wr(SE_OUT0_KROWS,     1);
+    se_wr(SE_OUT0_KCOLS,     1);
+    se_wr(SE_OUT0_REUSE_DIM, 3);
+
+    /* Arm both streams simultaneously */
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_OUT0);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_OUT0 | CTRL_START);
+
+    /* Pop + push pipeline — unrolled to keep the .word encoding deterministic. */
+    uint32_t k0, k1, k2, k3;
+    STREAM_POP(k0, 0); STREAM_PUSH(k0, 0);
+    STREAM_POP(k1, 0); STREAM_PUSH(k1, 0);
+    STREAM_POP(k2, 0); STREAM_PUSH(k2, 0);
+    STREAM_POP(k3, 0); STREAM_PUSH(k3, 0);
+
+    /* Poll for BOTH done bits asserted; poll_status_bit() short-circuits on
+     * any matching bit, so we do an inline (status & mask) == mask poll. */
+    {
+        const uint32_t want = STATUS_DONE_IN0 | STATUS_DONE_OUT0;
+        int got = 0;
+        for (int p = 0; p < DEBUG_POLL_LIMIT; p++) {
+            if ((se_rd(SE_STATUS) & want) == want) { got = 1; break; }
+            for (volatile int d = 0; d < 10; d++) {}
+        }
+        if (!got) {
+            uint32_t s = se_rd(SE_STATUS) & 0xFFu;
+            *exit_reg = 0x80270000UL | s;
+            return 1;
+        }
+    }
+
+    asm volatile ("fence" ::: "memory");
+    if (out_buf_k[0] != 0xCAFEBABEu) { *exit_reg = 0x80280000UL | (out_buf_k[0] & 0xFFFFu); return 1; }
+    if (out_buf_k[1] != 0xCAFEBABFu) { *exit_reg = 0x80290000UL | (out_buf_k[1] & 0xFFFFu); return 1; }
+    if (out_buf_k[2] != 0xCAFEBAC0u) { *exit_reg = 0x802A0000UL | (out_buf_k[2] & 0xFFFFu); return 1; }
+    if (out_buf_k[3] != 0xCAFEBAC1u) { *exit_reg = 0x802B0000UL | (out_buf_k[3] & 0xFFFFu); return 1; }
+
+    /* Also ensure k0..k3 matched the source pattern, otherwise we drained
+     * the in0 FIFO with foreign data. (k0..k3 should equal test_buf[0..3]
+     * since they were the pop results.) */
+    if (k0 != 0xCAFEBABEu) { *exit_reg = 0x802C0000UL | (k0 & 0xFFFFu); return 1; }
+    if (k1 != 0xCAFEBABFu) { *exit_reg = 0x802D0000UL | (k1 & 0xFFFFu); return 1; }
+    if (k2 != 0xCAFEBAC0u) { *exit_reg = 0x802E0000UL | (k2 & 0xFFFFu); return 1; }
+    if (k3 != 0xCAFEBAC1u) { *exit_reg = 0x802F0000UL | (k3 & 0xFFFFu); return 1; }
+
+    /* Phase L: stress concurrent pop+push at scale that fills write FIFO.
+     *
+     * FIFO_DEPTH=32; we drive 64 iterations so the backend MUST drain bursts
+     * while the kernel keeps pushing. This is the actual scenario from the
+     * mvt/jac1d kernels where the original Bug B was reported. If the
+     * backpressure path between push_ready and the AXI write FSM has any
+     * deadlock, this will hang.
+     *
+     * Source: src_buf_l[0..63] = 0xC0DE0000..C0DE003F
+     * Dest:   out_buf_l[0..63], expected to equal source
+     *
+     * Exit codes:
+     *   0x80300000 | (status & 0xFF)  — pop+push timeout (read STATUS for which done bit missing)
+     *   0x80310000 | (idx)            — first mismatched out_buf_l[idx]
+     *   0x80320000 | (idx)            — first mismatched popped value during the loop
+     */
+    #define L_ELEMS 64
+    static volatile uint32_t src_buf_l[L_ELEMS] __attribute__((aligned(16)));
+    static volatile uint32_t out_buf_l[L_ELEMS] __attribute__((aligned(16)));
+    for (int i = 0; i < L_ELEMS; i++) src_buf_l[i] = 0xC0DE0000u | (uint32_t)i;
+    for (int i = 0; i < L_ELEMS; i++) out_buf_l[i] = 0;
+    asm volatile ("fence" ::: "memory");
+
+    se_wr(SE_IN0_BASE_ADDR, (uint32_t)src_buf_l);
+    se_wr(SE_IN0_ELEM_SIZE, 4);
+    se_wr(SE_IN0_DIM,       1);
+    se_wr(SE_IN0_BOUND0,    L_ELEMS);
+    se_wr(SE_IN0_BOUND1,    0);
+    se_wr(SE_IN0_BOUND2,    0);
+    se_wr(SE_IN0_STRIDE0,   4);
+    se_wr(SE_IN0_STRIDE1,   0);
+    se_wr(SE_IN0_STRIDE2,   0);
+    se_wr(SE_IN0_KROWS,     1);
+    se_wr(SE_IN0_KCOLS,     1);
+    se_wr(SE_IN0_REUSE_DIM, 3);
+
+    se_wr(SE_OUT0_BASE_ADDR, (uint32_t)out_buf_l);
+    se_wr(SE_OUT0_ELEM_SIZE, 4);
+    se_wr(SE_OUT0_DIM,       1);
+    se_wr(SE_OUT0_BOUND0,    L_ELEMS);
+    se_wr(SE_OUT0_BOUND1,    0);
+    se_wr(SE_OUT0_BOUND2,    0);
+    se_wr(SE_OUT0_STRIDE0,   4);
+    se_wr(SE_OUT0_STRIDE1,   0);
+    se_wr(SE_OUT0_STRIDE2,   0);
+    se_wr(SE_OUT0_KROWS,     1);
+    se_wr(SE_OUT0_KCOLS,     1);
+    se_wr(SE_OUT0_REUSE_DIM, 3);
+
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_OUT0);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_OUT0 | CTRL_START);
+
+    /* Tight pop->push loop. Each push will eventually stall on push_ready
+     * once FIFO has 32 entries in flight; the backend's burst-of-4 drain
+     * must release one slot per ~10-cycle AXI burst. */
+    int loop_mismatch_idx = -1;
+    for (int i = 0; i < L_ELEMS; i++) {
+        uint32_t v;
+        STREAM_POP(v, 0);
+        if (v != (0xC0DE0000u | (uint32_t)i)) {
+            if (loop_mismatch_idx < 0) loop_mismatch_idx = i;
+        }
+        STREAM_PUSH(v, 0);
+    }
+
+    if (loop_mismatch_idx >= 0) {
+        *exit_reg = 0x80320000UL | ((uint32_t)loop_mismatch_idx & 0xFFFFu);
+        return 1;
+    }
+
+    /* Both done bits must rise */
+    {
+        const uint32_t want = STATUS_DONE_IN0 | STATUS_DONE_OUT0;
+        int got = 0;
+        for (int p = 0; p < DEBUG_POLL_LIMIT; p++) {
+            if ((se_rd(SE_STATUS) & want) == want) { got = 1; break; }
+            for (volatile int d = 0; d < 10; d++) {}
+        }
+        if (!got) {
+            uint32_t s = se_rd(SE_STATUS) & 0xFFu;
+            *exit_reg = 0x80300000UL | s;
+            return 1;
+        }
+    }
+
+    asm volatile ("fence" ::: "memory");
+    for (int i = 0; i < L_ELEMS; i++) {
+        if (out_buf_l[i] != (0xC0DE0000u | (uint32_t)i)) {
+            *exit_reg = 0x80310000UL | ((uint32_t)i & 0xFFFFu);
+            return 1;
+        }
+    }
+
     *exit_reg = (fail_count == 0) ? EXIT_PASS : EXIT_FAIL;
     return (fail_count == 0) ? 0 : 1;
 }

@@ -53,6 +53,27 @@ endif
 
 CFLAGS += $(KERNEL_DEFS)
 
+# Dataset selector for se_bench. Maps to -DDATASET_<SIZE> compile define
+# that selects the kernel size constants (N, M, T, etc.) in se_bench.c.
+# Valid: MINI | SMALL | MEDIUM | LARGE. Default MINI to match historical
+# canonical results. The same string is also forwarded as the +DATASET=
+# plusarg used by the AXI trace logger to name the trace file.
+DATASET ?= MINI
+
+ifeq      ($(DATASET),MINI)
+  DATASET_DEFS = -DDATASET_MINI
+else ifeq ($(DATASET),SMALL)
+  DATASET_DEFS = -DDATASET_SMALL
+else ifeq ($(DATASET),MEDIUM)
+  DATASET_DEFS = -DDATASET_MEDIUM
+else ifeq ($(DATASET),LARGE)
+  DATASET_DEFS = -DDATASET_LARGE
+else
+  $(error Unknown DATASET=$(DATASET). Valid: MINI SMALL MEDIUM LARGE)
+endif
+
+CFLAGS += $(DATASET_DEFS)
+
 SRCS    = custom/crt0.S       \
           custom/vectors.S     \
           custom/syscalls.c    \
@@ -92,6 +113,10 @@ clean_smoke:
 # Fast simulation using PRELOAD mode — writes firmware directly to L2 SRAM,
 # skipping the 20-min JTAG boot. Boot completes in ~200 μs sim time.
 # Requires make comp && make opt in $(SIM_DIR) after changing tb_pulp.sv.
+#
+# KERNEL and DATASET are forwarded as +plusargs to the TB so the AXI trace
+# block (when enabled via ENABLE_TRACE compile define) names its files
+# correctly. The plusargs are harmless when tracing is off.
 sim_fast: $(HEX)
 	cd $(SIM_DIR) && mkdir -p vectors && \
 	python3 ../pulp-runtime/bin/stim_utils.py --binary=$(abspath $(ELF)) --vectors=$(abspath $(SIM_DIR))/vectors/stim.txt && \
@@ -101,6 +126,64 @@ sim_fast: $(HEX)
 	     +UVM_NO_RELNOTES -stats -t ps \
 	     -sv_lib $(SVLIB) \
 	     +stimuli=$(abspath $(SIM_DIR))/vectors/stim.txt \
+	     +KERNEL=$(KERNEL) +DATASET=$(DATASET) \
+	     -gLOAD_L2=PRELOAD \
+	     -do "set StdArithNoWarnings 1; set NumericStdNoWarnings 1" \
+	     -do "run -all" \
+	     -do "quit -code [examine -radix decimal sim:/tb_pulp/exit_status]"
+
+# Trace-enabled simulation: produces one Ramulator trace file per run, named
+#   {KERNEL}_{DATASET}_{VARIANT}_rtl.trace in $(SIM_DIR).
+#
+# VARIANT=bl   → only the baseline kernel runs in firmware; the TB monitors
+#                s_core_ext_bus (cluster data path to L2). Output trace
+#                contains baseline lw/sw addresses only.
+# VARIANT=se   → only SE-pop+push runs; the TB monitors s_se_ext_bus (the
+#                SE master port). Output trace contains SE AR/AW addresses
+#                with burst expansion applied.
+#
+# Usage:
+#   make -f Makefile.se_smoke APP=se_bench KERNEL=gemm DATASET=MINI VARIANT=bl sim_trace
+#   make -f Makefile.se_smoke APP=se_bench KERNEL=gemm DATASET=MINI VARIANT=se sim_trace
+#
+# A trace-enabled RTL build is required first (one-time, until cleaned):
+#   cd ../../../../sim && \
+#       make clean && make lib && \
+#       make build TRACE_DEFINES=+define+ENABLE_TRACE && \
+#       make opt
+# To return to a non-tracing build, rerun without TRACE_DEFINES.
+
+# Map VARIANT to a firmware compile define so only the chosen kernel variant
+# is included in the binary. Default is "se" if VARIANT is unset.
+VARIANT ?= se
+ifeq ($(VARIANT),bl)
+    VARIANT_DEF = -DBENCH_VARIANT_BL_ONLY
+else ifeq ($(VARIANT),se)
+    VARIANT_DEF = -DBENCH_VARIANT_SE_ONLY
+else
+    VARIANT_DEF =
+endif
+CFLAGS += $(VARIANT_DEF)
+
+sim_trace: $(HEX)
+	@if [ -z "$(KERNEL)" ] || [ -z "$(DATASET)" ]; then \
+	    echo "ERROR: sim_trace requires KERNEL=<name> DATASET=<size> VARIANT=<bl|se>"; \
+	    echo "Example: make -f Makefile.se_smoke APP=se_bench KERNEL=gemm DATASET=MINI VARIANT=se sim_trace"; \
+	    exit 1; \
+	fi
+	@if [ "$(VARIANT)" != "bl" ] && [ "$(VARIANT)" != "se" ]; then \
+	    echo "ERROR: VARIANT must be 'bl' or 'se', got '$(VARIANT)'"; \
+	    exit 1; \
+	fi
+	cd $(SIM_DIR) && mkdir -p vectors && \
+	python3 ../pulp-runtime/bin/stim_utils.py --binary=$(abspath $(ELF)) --vectors=$(abspath $(SIM_DIR))/vectors/stim.txt && \
+	SALT_LICENSE_SERVER=1717@giotto.fe.up.pt $(VSIM) -64 -c vopt_tb \
+	     -L models_lib -L vip_lib \
+	     -suppress vsim-3009 -suppress vsim-8683 \
+	     +UVM_NO_RELNOTES -stats -t ps \
+	     -sv_lib $(SVLIB) \
+	     +stimuli=$(abspath $(SIM_DIR))/vectors/stim.txt \
+	     +KERNEL=$(KERNEL) +DATASET=$(DATASET) +VARIANT=$(VARIANT) \
 	     -gLOAD_L2=PRELOAD \
 	     -do "set StdArithNoWarnings 1; set NumericStdNoWarnings 1" \
 	     -do "run -all" \

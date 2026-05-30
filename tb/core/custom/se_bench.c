@@ -4,18 +4,50 @@
  * Compiles with `make -f Makefile.se_smoke APP=se_bench KERNEL=<n> sim_fast`
  * where <n> ∈ { jac1d, mvt, atax, gemm, 2mm, jac2d, all }.
  *
- * Per enabled kernel: runs the baseline (regular ld/sw) then the SE version
- * (stream.pop from in0[/in1] + regular sw for output) and records two
- * BENCH_RESULTS slots that tb_pulp.sv prints after exit.
+ * Per enabled kernel: runs three variants and records three BENCH_RESULTS
+ * slots that tb_pulp.sv prints after exit:
+ *   _0001  baseline   — regular ld/sw, no SE
+ *   _0002  SE-pop     — stream.pop from in{0,1} + regular sw for output
+ *   _0003  SE-pop+pw  — stream.pop for input + stream.push for output
  *
- * SE write streams are NOT used here — the kernel-driven pop+push concurrent
- * pattern hangs as of 2026-05-17. All output paths use regular `sw`.
+ * Bug B (concurrent pop+push hang) was verified resolved 2026-05-22 by
+ * se_smoke.c Phases K and L. Write-FSM partial-burst flush (eng_done_i)
+ * was added 2026-05-23 in se_axi_backend.sv, enabling atax (M=38, N=42)
+ * to use real bounds without dummy-push padding.
  *
  * Sizes are PolyBench MINI per dissertation descriptor table.
  */
 
 #include <stdint.h>
 #include "bench.h"
+
+/* BENCH_VARIANT selects which kernel variants execute. Used for AXI trace
+ * cross-validation, where contamination between variants must be avoided.
+ *   unset / RUN_ALL  — all three (BL, SE-pop, SE-pop+push) execute (default)
+ *   RUN_BL_ONLY      — only baseline executes; SE backends remain idle so
+ *                      only s_core_ext_bus shows traffic in the AXI trace
+ *   RUN_SE_ONLY      — only SE-pop+push executes; baseline and SE-pop are
+ *                      skipped so the BL data path stays clean
+ * Pass -DBENCH_VARIANT_BL_ONLY or -DBENCH_VARIANT_SE_ONLY at compile time
+ * to select a single variant. */
+#if !defined(BENCH_VARIANT_BL_ONLY) && !defined(BENCH_VARIANT_SE_ONLY)
+#define BENCH_VARIANT_ALL
+#endif
+#if defined(BENCH_VARIANT_ALL) || defined(BENCH_VARIANT_BL_ONLY)
+#define BENCH_DO_BL  1
+#else
+#define BENCH_DO_BL  0
+#endif
+#if defined(BENCH_VARIANT_ALL)
+#define BENCH_DO_SE  1
+#else
+#define BENCH_DO_SE  0
+#endif
+#if defined(BENCH_VARIANT_ALL) || defined(BENCH_VARIANT_SE_ONLY)
+#define BENCH_DO_PW  1
+#else
+#define BENCH_DO_PW  0
+#endif
 
 /* ── Exit protocol (matches se_smoke + tb_pulp poll) ──────────────────── */
 #define EXIT_ADDR  0x1A1040A0UL
@@ -48,13 +80,27 @@
 #define SE_IN1_KROWS        (SE_BASE + 0x54)
 #define SE_IN1_KCOLS        (SE_BASE + 0x58)
 #define SE_IN1_REUSE_DIM    (SE_BASE + 0x5C)
+#define SE_OUT0_BASE_ADDR   (SE_BASE + 0x60)
+#define SE_OUT0_ELEM_SIZE   (SE_BASE + 0x64)
+#define SE_OUT0_DIM         (SE_BASE + 0x68)
+#define SE_OUT0_BOUND0      (SE_BASE + 0x6C)
+#define SE_OUT0_BOUND1      (SE_BASE + 0x70)
+#define SE_OUT0_BOUND2      (SE_BASE + 0x74)
+#define SE_OUT0_STRIDE0     (SE_BASE + 0x78)
+#define SE_OUT0_STRIDE1     (SE_BASE + 0x7C)
+#define SE_OUT0_STRIDE2     (SE_BASE + 0x80)
+#define SE_OUT0_KROWS       (SE_BASE + 0x84)
+#define SE_OUT0_KCOLS       (SE_BASE + 0x88)
+#define SE_OUT0_REUSE_DIM   (SE_BASE + 0x8C)
 #define SE_CTRL             (SE_BASE + 0x90)
 #define SE_STATUS           (SE_BASE + 0x94)
 
 #define STATUS_DONE_IN0     (1u << 0)
 #define STATUS_DONE_IN1     (1u << 1)
+#define STATUS_DONE_OUT0    (1u << 2)
 #define CTRL_CFG_IN0        (1u << 1)
 #define CTRL_CFG_IN1        (1u << 2)
+#define CTRL_CFG_OUT0       (1u << 3)
 #define CTRL_START          (1u << 0)
 #define MAX_DIM             3
 
@@ -72,6 +118,16 @@ static inline uint32_t se_rd(uint32_t addr)               { return *(volatile ui
     register uint32_t _se_r asm("a0"); \
     __asm__ volatile (".word 0x0010657b" : "=r"(_se_r) :: "memory"); \
     (rd) = _se_r; \
+} while (0)
+
+/* stream.push sid=0 — funct3=111, rs1=a0(x10), rs2=x0
+ *   encoding: [funct7=0][rs2=00000][rs1=01010][funct3=111][rd=00000][opcode=1111011] = 0x0005707b
+ * Concurrent pop+push validated 2026-05-22 by se_smoke Phase L (64 iters,
+ * fills the 32-entry write FIFO). The earlier "Bug B hang" was soft-emul
+ * slowness mistaken for a hang; resolved by HWFP + icache + Option-D fix. */
+#define STREAM_PUSH_0(rs) do { \
+    register uint32_t _se_r asm("a0") = (uint32_t)(rs); \
+    __asm__ volatile (".word 0x0005707b" :: "r"(_se_r) : "memory"); \
 } while (0)
 
 typedef union { uint32_t u; float f; } f2u_t;
@@ -105,6 +161,25 @@ static void cfg_in0(uint32_t base, uint32_t dim,
     se_wr(SE_IN0_REUSE_DIM, reuse_dim);
 }
 
+static void cfg_out0(uint32_t base, uint32_t dim,
+                     uint32_t b0, uint32_t b1, uint32_t b2,
+                     uint32_t s0, uint32_t s1, uint32_t s2,
+                     uint32_t krows, uint32_t kcols, uint32_t reuse_dim)
+{
+    se_wr(SE_OUT0_BASE_ADDR, base);
+    se_wr(SE_OUT0_ELEM_SIZE, 4);
+    se_wr(SE_OUT0_DIM,       dim);
+    se_wr(SE_OUT0_BOUND0,    b0);
+    se_wr(SE_OUT0_BOUND1,    b1);
+    se_wr(SE_OUT0_BOUND2,    b2);
+    se_wr(SE_OUT0_STRIDE0,   s0);
+    se_wr(SE_OUT0_STRIDE1,   s1);
+    se_wr(SE_OUT0_STRIDE2,   s2);
+    se_wr(SE_OUT0_KROWS,     krows);
+    se_wr(SE_OUT0_KCOLS,     kcols);
+    se_wr(SE_OUT0_REUSE_DIM, reuse_dim);
+}
+
 static void cfg_in1(uint32_t base, uint32_t dim,
                     uint32_t b0, uint32_t b1, uint32_t b2,
                     uint32_t s0, uint32_t s1, uint32_t s2,
@@ -128,11 +203,31 @@ static void cfg_in1(uint32_t base, uint32_t dim,
  *  KERNEL: jacobi-1d  (PolyBench MINI: N=30, T=20)                       *
  * ══════════════════════════════════════════════════════════════════════ */
 #ifdef BENCH_JAC1D
-#define J1_N      30  /* PolyBench-MINI */
-#define J1_T      20  /* PolyBench-MINI */
+/* PolyBench dataset sizes — selected by -DDATASET_<SIZE> from the Makefile.
+ * jac1d_pad arrays scale as 4·(J1_N + 3) bytes each (two arrays). */
+#if defined(DATASET_LARGE)
+#define J1_N      2000
+#define J1_T      500
+#elif defined(DATASET_MEDIUM)
+#define J1_N      400
+#define J1_T      100
+#elif defined(DATASET_SMALL)
+#define J1_N      120
+#define J1_T      40
+#else  /* MINI default */
+#define J1_N      30
+#define J1_T      20
+#endif
 
-static float j1_A[J1_N];
-static float j1_B[J1_N];
+/* For the SE-push variant the write starts at &dst[1] — we need that
+ * address to be 16B aligned (A3 burst alignment). Trick: declare a
+ * 16B-aligned padded storage and expose j1_A/j1_B at +3 floats so
+ * (&j1_*[1] = pad + 16) is 16B aligned. Logical size J1_N preserved;
+ * writes cover j1_*[1..J1_N-2] = 28 elements = 7 bursts of 4. */
+static float j1_A_pad[J1_N + 3] __attribute__((aligned(16)));
+static float j1_B_pad[J1_N + 3] __attribute__((aligned(16)));
+#define j1_A (&j1_A_pad[3])
+#define j1_B (&j1_B_pad[3])
 
 static void j1_init(void)
 {
@@ -183,20 +278,63 @@ static int j1_se(void)
     return 0;
 }
 
+/* SE-read+write pass: in0 = 3-element window over src, out0 = dst[1..N-2]
+ * (28 elements = 7 bursts of 4). dst is aligned via the j1_*_pad shift. */
+static int j1_se_pass_pw(const float *src, float *dst)
+{
+    cfg_in0((uint32_t)src, 2, 1, J1_N - 2, 0, 4, 4, 0, 3, 1, MAX_DIM);
+    cfg_out0((uint32_t)&dst[1], 1,
+             J1_N - 2, 0, 0,           4, 0, 0,
+             1, 1, MAX_DIM);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_OUT0);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_OUT0 | CTRL_START);
+
+    const float third = 1.0f / 3.0f;
+    f2u_t e0, e1, e2, w;
+    for (int i = 0; i < J1_N - 2; i++) {
+        STREAM_POP_0(e0.u);
+        STREAM_POP_0(e1.u);
+        STREAM_POP_0(e2.u);
+        w.f = (e0.f + e1.f + e2.f) * third;
+        STREAM_PUSH_0(w.u);
+    }
+    return wait_done(STATUS_DONE_IN0 | STATUS_DONE_OUT0);
+}
+
+static int j1_se_pw(void)
+{
+    for (int t = 0; t < J1_T; t++) {
+        if (j1_se_pass_pw(j1_A, j1_B)) return 1;
+        if (j1_se_pass_pw(j1_B, j1_A)) return 2;
+    }
+    return 0;
+}
+
 static void do_jac1d(void)
 {
     uint32_t c0, c1, i0, i1;
+    (void)c0; (void)c1; (void)i0; (void)i1;
+#if BENCH_DO_BL
     j1_init();
     c0 = bench_cycle(); i0 = bench_instret();
     j1_baseline();
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0x1A1C0001u, c1 - c0, i1 - i0);
-
+#endif
+#if BENCH_DO_SE
     j1_init();
     c0 = bench_cycle(); i0 = bench_instret();
     int err = j1_se();
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0x1A1C0002u | (err << 28), c1 - c0, i1 - i0);
+#endif
+#if BENCH_DO_PW
+    j1_init();
+    c0 = bench_cycle(); i0 = bench_instret();
+    int err_pw = j1_se_pw();
+    c1 = bench_cycle(); i1 = bench_instret();
+    bench_record(0x1A1C0003u | (err_pw << 28), c1 - c0, i1 - i0);
+#endif
 }
 #endif /* BENCH_JAC1D */
 
@@ -209,11 +347,21 @@ static void do_jac1d(void)
 /* PolyBench-MINI strict size; ~5-6 min wall per kernel side at N=40 with
  * the AGU-gating fix. Larger N amortizes the SE descriptor-config overhead
  * (which dominates the small-N regime — see N=12 measurements). */
+/* mvt arrays scale as 4·N·(N+4) bytes (A is N×N, x1/x2/y1/y2 are length N).
+ * MEDIUM (N=400) requires 640 KB which exceeds the 512 KB L2; the macro
+ * here still accepts MEDIUM so the firmware is portable to larger L2. */
+#if defined(DATASET_MEDIUM)
+#define MVT_N     400
+#elif defined(DATASET_SMALL)
+#define MVT_N     120
+#else  /* MINI */
 #define MVT_N     40
+#endif
 
 static float mvt_A [MVT_N * MVT_N];
-static float mvt_x1[MVT_N];
-static float mvt_x2[MVT_N];
+/* x1/x2 16B-aligned for SE out0 writes (A3 burst alignment). N=40, 40%4=0. */
+static float mvt_x1[MVT_N] __attribute__((aligned(16)));
+static float mvt_x2[MVT_N] __attribute__((aligned(16)));
 static float mvt_y1[MVT_N];
 static float mvt_y2[MVT_N];
 
@@ -294,20 +442,92 @@ static int mvt_se(void)
     return 0;
 }
 
+/* SE-read+write variants: add out0 = x1/x2 (40 elements, 10 bursts of 4).
+ * x1/x2 are accumulated; we read the prior value with a regular load
+ * before pushing the updated value — no read-after-write hazard since
+ * iteration i only touches x[i] (push for i-1 doesn't affect read of x[i]).*/
+static int mvt_se_pass1_pw(void)
+{
+    cfg_in0((uint32_t)mvt_A, 2,
+            MVT_N, MVT_N, 0,        4, MVT_N * 4, 0,    1, 1, MAX_DIM);
+    cfg_in1((uint32_t)mvt_y1, 2,
+            MVT_N, MVT_N, 0,        4, 0, 0,            1, 1, 1);
+    cfg_out0((uint32_t)mvt_x1, 1,
+             MVT_N, 0, 0,            4, 0, 0,            1, 1, MAX_DIM);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0 | CTRL_START);
+
+    f2u_t a, y, x;
+    for (int i = 0; i < MVT_N; i++) {
+        float sum = 0.0f;
+        for (int j = 0; j < MVT_N; j++) {
+            STREAM_POP_0(a.u);
+            STREAM_POP_1(y.u);
+            sum += a.f * y.f;
+        }
+        x.f = mvt_x1[i] + sum;
+        STREAM_PUSH_0(x.u);
+    }
+    return wait_done(STATUS_DONE_IN0 | STATUS_DONE_IN1 | STATUS_DONE_OUT0);
+}
+
+static int mvt_se_pass2_pw(void)
+{
+    cfg_in0((uint32_t)mvt_A, 2,
+            MVT_N, MVT_N, 0,        MVT_N * 4, 4, 0,    1, 1, MAX_DIM);
+    cfg_in1((uint32_t)mvt_y2, 2,
+            MVT_N, MVT_N, 0,        4, 0, 0,            1, 1, 1);
+    cfg_out0((uint32_t)mvt_x2, 1,
+             MVT_N, 0, 0,            4, 0, 0,            1, 1, MAX_DIM);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0 | CTRL_START);
+
+    f2u_t a, y, x;
+    for (int i = 0; i < MVT_N; i++) {
+        float sum = 0.0f;
+        for (int j = 0; j < MVT_N; j++) {
+            STREAM_POP_0(a.u);
+            STREAM_POP_1(y.u);
+            sum += a.f * y.f;
+        }
+        x.f = mvt_x2[i] + sum;
+        STREAM_PUSH_0(x.u);
+    }
+    return wait_done(STATUS_DONE_IN0 | STATUS_DONE_IN1 | STATUS_DONE_OUT0);
+}
+
+static int mvt_se_pw(void)
+{
+    int r = mvt_se_pass1_pw();   if (r) return 1;
+    r     = mvt_se_pass2_pw();   if (r) return 2;
+    return 0;
+}
+
 static void do_mvt(void)
 {
     uint32_t c0, c1, i0, i1;
+    (void)c0; (void)c1; (void)i0; (void)i1;
+#if BENCH_DO_BL
     mvt_init();
     c0 = bench_cycle(); i0 = bench_instret();
     mvt_baseline();
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0x6D710001u, c1 - c0, i1 - i0);
-
+#endif
+#if BENCH_DO_SE
     mvt_init();
     c0 = bench_cycle(); i0 = bench_instret();
     int err = mvt_se();
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0x6D710002u | (err << 28), c1 - c0, i1 - i0);
+#endif
+#if BENCH_DO_PW
+    mvt_init();
+    c0 = bench_cycle(); i0 = bench_instret();
+    int err_pw = mvt_se_pw();
+    c1 = bench_cycle(); i1 = bench_instret();
+    bench_record(0x6D710003u | (err_pw << 28), c1 - c0, i1 - i0);
+#endif
 }
 #endif /* BENCH_MVT */
 
@@ -317,13 +537,30 @@ static void do_mvt(void)
  *  pass 2: y[j]   = Σ_i A[i][j] * tmp[i]                                 *
  * ══════════════════════════════════════════════════════════════════════ */
 #ifdef BENCH_ATAX
+/* atax A matrix is M×N floats, tmp is M, x/y are N each.
+ * MEDIUM (M=390, N=410) requires ~629 KB which exceeds the 512 KB L2. */
+#if defined(DATASET_MEDIUM)
+#define ATAX_M    390
+#define ATAX_N    410
+#elif defined(DATASET_SMALL)
+#define ATAX_M    116
+#define ATAX_N    124
+#else  /* MINI */
 #define ATAX_M    38
 #define ATAX_N    42
+#endif
 
+/* ATAX_M=38, ATAX_N=42 — neither is a multiple of 4. Originally the SE
+ * write FSM was hard-locked to 4-word bursts and dangling words sat in
+ * the backend forever; we worked around it by padding to M_PAD=40,
+ * N_PAD=44 with dummy pushes. After the 2026-05-22 partial-burst-flush
+ * fix in se_axi_backend.sv (eng_done_i triggers a short burst with
+ * AWLEN<=1 and WSTRB-masked last beat), bound[0]=M and bound[0]=N work
+ * directly. 16B alignment of the buffer base is still required. */
 static float atax_A  [ATAX_M * ATAX_N];
 static float atax_x  [ATAX_N];
-static float atax_y  [ATAX_N];
-static float atax_tmp[ATAX_M];
+static float atax_y  [ATAX_N] __attribute__((aligned(16)));
+static float atax_tmp[ATAX_M] __attribute__((aligned(16)));
 
 #define ATAX_A_(i,j) atax_A[(i) * ATAX_N + (j)]
 
@@ -397,20 +634,88 @@ static int atax_se(void)
     return 0;
 }
 
+/* Pass1 SE-read+write: in0=A row-major, out0=atax_tmp (38 elements = 9 full
+ * bursts + 1 partial 2-word burst, flushed by eng_done_i in backend). */
+static int atax_se_pass1_pw(void)
+{
+    cfg_in0((uint32_t)atax_A, 2,
+            ATAX_N, ATAX_M, 0,    4, ATAX_N * 4, 0,    1, 1, MAX_DIM);
+    cfg_out0((uint32_t)atax_tmp, 1,
+             ATAX_M, 0, 0,        4, 0, 0,             1, 1, MAX_DIM);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_OUT0);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_OUT0 | CTRL_START);
+
+    f2u_t a, t;
+    for (int i = 0; i < ATAX_M; i++) {
+        float sum = 0.0f;
+        for (int j = 0; j < ATAX_N; j++) {
+            STREAM_POP_0(a.u);
+            sum += a.f * atax_x[j];
+        }
+        t.f = sum;
+        STREAM_PUSH_0(t.u);
+    }
+    return wait_done(STATUS_DONE_IN0 | STATUS_DONE_OUT0);
+}
+
+/* Pass2 SE-read+write: same accumulate semantics as baseline (y[j] += ...).
+ * Reads atax_y[j] via load BEFORE pushing the updated value — push for j-1
+ * doesn't conflict with read of j. 42 elements = 10 full bursts + 1 partial
+ * 2-word burst, flushed by eng_done_i in backend. */
+static int atax_se_pass2_pw(void)
+{
+    cfg_in0((uint32_t)atax_A, 2,
+            ATAX_M, ATAX_N, 0,    ATAX_N * 4, 4, 0,    1, 1, MAX_DIM);
+    cfg_out0((uint32_t)atax_y, 1,
+             ATAX_N, 0, 0,        4, 0, 0,             1, 1, MAX_DIM);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_OUT0);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_OUT0 | CTRL_START);
+
+    f2u_t a, y;
+    for (int j = 0; j < ATAX_N; j++) {
+        float sum = 0.0f;
+        for (int i = 0; i < ATAX_M; i++) {
+            STREAM_POP_0(a.u);
+            sum += a.f * atax_tmp[i];
+        }
+        y.f = atax_y[j] + sum;
+        STREAM_PUSH_0(y.u);
+    }
+    return wait_done(STATUS_DONE_IN0 | STATUS_DONE_OUT0);
+}
+
+static int atax_se_pw(void)
+{
+    int r = atax_se_pass1_pw();   if (r) return 1;
+    r     = atax_se_pass2_pw();   if (r) return 2;
+    return 0;
+}
+
 static void do_atax(void)
 {
     uint32_t c0, c1, i0, i1;
+    (void)c0; (void)c1; (void)i0; (void)i1;
+#if BENCH_DO_BL
     atax_init();
     c0 = bench_cycle(); i0 = bench_instret();
     atax_baseline();
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0xA1A50001u, c1 - c0, i1 - i0);
-
+#endif
+#if BENCH_DO_SE
     atax_init();
     c0 = bench_cycle(); i0 = bench_instret();
     int err = atax_se();
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0xA1A50002u | (err << 28), c1 - c0, i1 - i0);
+#endif
+#if BENCH_DO_PW
+    atax_init();
+    c0 = bench_cycle(); i0 = bench_instret();
+    int err_pw = atax_se_pw();
+    c1 = bench_cycle(); i1 = bench_instret();
+    bench_record(0xA1A50003u | (err_pw << 28), c1 - c0, i1 - i0);
+#endif
 }
 #endif /* BENCH_ATAX */
 
@@ -420,14 +725,28 @@ static void do_atax(void)
  *  (no β·C term — matches the 3-stream descriptor table)                 *
  * ══════════════════════════════════════════════════════════════════════ */
 #ifdef BENCH_GEMM
+/* gemm: A is NI×NK, B is NK×NJ, C is NI×NJ.
+ * MEDIUM (200/220/240) requires ~566 KB; exceeds the 512 KB L2. */
+#if defined(DATASET_MEDIUM)
+#define GE_NI    200
+#define GE_NJ    220
+#define GE_NK    240
+#elif defined(DATASET_SMALL)
+#define GE_NI    60
+#define GE_NJ    70
+#define GE_NK    80
+#else  /* MINI */
 #define GE_NI    20
 #define GE_NJ    25
 #define GE_NK    30
+#endif
 #define GE_ALPHA 1.5f
 
 static float ge_A[GE_NI * GE_NK];
 static float ge_B[GE_NK * GE_NJ];
-static float ge_C[GE_NI * GE_NJ];
+/* ge_C 16-byte aligned for SE out0: write FSM emits AXI bursts of 4 words
+ * (16 B); first-burst start address must be 16B-aligned (A3 assertion). */
+static float ge_C[GE_NI * GE_NJ] __attribute__((aligned(16)));
 
 #define GE_A_(i,k) ge_A[(i) * GE_NK + (k)]
 #define GE_B_(k,j) ge_B[(k) * GE_NJ + (j)]
@@ -458,7 +777,7 @@ static void gemm_baseline(void)
 }
 
 /* SE pulls A as 3D stream (k inner, j middle, i outer with row-reuse via
- * stride[j]=0). B is loaded regularly. */
+ * stride[j]=0). B is loaded regularly. C is written via regular sw. */
 static int gemm_se(void)
 {
     cfg_in0((uint32_t)ge_A, 3,
@@ -480,6 +799,38 @@ static int gemm_se(void)
     return wait_done(STATUS_DONE_IN0);
 }
 
+/* SE-read+write variant: same in0 stream as gemm_se, plus an out0 stream
+ * that pushes one C[i][j] per inner-loop completion (NJ*NI = 500 pushes,
+ * 125 AXI write bursts of 4 words each). The pop+push concurrent pattern
+ * was the original Bug B; resolved as of 2026-05-22 (se_smoke Phase L). */
+static int gemm_se_pw(void)
+{
+    cfg_in0((uint32_t)ge_A, 3,
+            GE_NK, GE_NJ, GE_NI,        4, 0, GE_NK * 4,
+            1, 1, 1);
+    /* out0: 2D iteration over (j inner, i outer) writing C[i][j] row-major.
+     *   bound=(NJ, NI), stride=(4, NJ*4) — j increments 4 bytes, i jumps to
+     *   the next row of NJ floats. Total 500 elements = 125 bursts of 4. */
+    cfg_out0((uint32_t)ge_C, 2,
+             GE_NJ, GE_NI, 0,           4, GE_NJ * 4, 0,
+             1, 1, MAX_DIM);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_OUT0);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_OUT0 | CTRL_START);
+
+    f2u_t a, c;
+    for (int i = 0; i < GE_NI; i++)
+        for (int j = 0; j < GE_NJ; j++) {
+            float acc = 0.0f;
+            for (int k = 0; k < GE_NK; k++) {
+                STREAM_POP_0(a.u);
+                acc += a.f * GE_B_(k,j);
+            }
+            c.f = GE_ALPHA * acc;
+            STREAM_PUSH_0(c.u);
+        }
+    return wait_done(STATUS_DONE_IN0 | STATUS_DONE_OUT0);
+}
+
 static void do_gemm(void)
 {
     uint32_t c0, c1, i0, i1;
@@ -490,20 +841,34 @@ static void do_gemm(void)
      * the sink AFTER bench_record so it doesn't pollute the cycle count.
      */
     static volatile float _gemm_sink;
+    (void)_gemm_sink; (void)c0; (void)c1; (void)i0; (void)i1;
 
+#if BENCH_DO_BL
     gemm_init();
     c0 = bench_cycle(); i0 = bench_instret();
     gemm_baseline();
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0xE6E10001u, c1 - c0, i1 - i0);
     _gemm_sink = GE_C_(GE_NI - 1, GE_NJ - 1);
+#endif
 
+#if BENCH_DO_SE
     gemm_init();
     c0 = bench_cycle(); i0 = bench_instret();
     int err = gemm_se();
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0xE6E10002u | (err << 28), c1 - c0, i1 - i0);
     _gemm_sink = GE_C_(GE_NI - 1, GE_NJ - 1);
+#endif
+
+#if BENCH_DO_PW
+    gemm_init();
+    c0 = bench_cycle(); i0 = bench_instret();
+    int err_pw = gemm_se_pw();
+    c1 = bench_cycle(); i1 = bench_instret();
+    bench_record(0xE6E10003u | (err_pw << 28), c1 - c0, i1 - i0);
+    _gemm_sink = GE_C_(GE_NI - 1, GE_NJ - 1);
+#endif
 }
 #endif /* BENCH_GEMM */
 
@@ -513,17 +878,33 @@ static void do_gemm(void)
  *  pass 2: D[i][j]   =       Σ_k tmp[i][k] * C[k][j]                      *
  * ══════════════════════════════════════════════════════════════════════ */
 #ifdef BENCH_2MM
+/* 2mm: A is NI×NK, B is NK×NJ, tmp is NI×NJ, C is NJ×NL, D is NI×NL.
+ * MEDIUM (180/190/210/220) requires ~755 KB; exceeds the 512 KB L2. */
+#if defined(DATASET_MEDIUM)
+#define MM_NI    180
+#define MM_NJ    190
+#define MM_NK    210
+#define MM_NL    220
+#elif defined(DATASET_SMALL)
+#define MM_NI    40
+#define MM_NJ    50
+#define MM_NK    70
+#define MM_NL    80
+#else  /* MINI */
 #define MM_NI    16
 #define MM_NJ    18
 #define MM_NK    22
 #define MM_NL    24
+#endif
 #define MM_ALPHA 1.5f
 
 static float mm_A  [MM_NI * MM_NK];
 static float mm_B  [MM_NK * MM_NJ];
-static float mm_tmp[MM_NI * MM_NJ];
+/* mm_tmp and mm_D are SE out0 targets in the _pw variant — 16B aligned for
+ * A3 burst alignment. NI*NJ=288, NI*NL=384, both divisible by 4. */
+static float mm_tmp[MM_NI * MM_NJ] __attribute__((aligned(16)));
 static float mm_C  [MM_NJ * MM_NL];
-static float mm_D  [MM_NI * MM_NL];
+static float mm_D  [MM_NI * MM_NL] __attribute__((aligned(16)));
 
 #define MM_A_(i,k)  mm_A  [(i) * MM_NK + (k)]
 #define MM_B_(k,j)  mm_B  [(k) * MM_NJ + (j)]
@@ -617,20 +998,102 @@ static int mm_se(void)
     return 0;
 }
 
+/* Pass1 SE-read+write: in0=A (3D row-reuse), out0=tmp (288 elements, 72 bursts) */
+static int mm_se_pass1_pw(void)
+{
+    cfg_in0((uint32_t)mm_A, 3,
+            MM_NK, MM_NJ, MM_NI,        4, 0, MM_NK * 4,
+            1, 1, 1);
+    cfg_out0((uint32_t)mm_tmp, 2,
+             MM_NJ, MM_NI, 0,            4, MM_NJ * 4, 0,
+             1, 1, MAX_DIM);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_OUT0);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_OUT0 | CTRL_START);
+
+    f2u_t a, t;
+    for (int i = 0; i < MM_NI; i++)
+        for (int j = 0; j < MM_NJ; j++) {
+            float acc = 0.0f;
+            for (int k = 0; k < MM_NK; k++) {
+                STREAM_POP_0(a.u);
+                acc += a.f * MM_B_(k,j);
+            }
+            t.f = MM_ALPHA * acc;
+            STREAM_PUSH_0(t.u);
+        }
+    return wait_done(STATUS_DONE_IN0 | STATUS_DONE_OUT0);
+}
+
+/* Pass2 SE-read+write: in0=tmp (3D row-reuse), out0=D (384 elements, 96 bursts).
+ * Pass1's wait_done(OUT0) ensures all tmp pushes have drained to L2 before
+ * pass2's in0 reads tmp — clean RAW barrier. */
+static int mm_se_pass2_pw(void)
+{
+    cfg_in0((uint32_t)mm_tmp, 3,
+            MM_NJ, MM_NL, MM_NI,        4, 0, MM_NJ * 4,
+            1, 1, 1);
+    cfg_out0((uint32_t)mm_D, 2,
+             MM_NL, MM_NI, 0,            4, MM_NL * 4, 0,
+             1, 1, MAX_DIM);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_OUT0);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_OUT0 | CTRL_START);
+
+    f2u_t t, d;
+    for (int i = 0; i < MM_NI; i++)
+        for (int l = 0; l < MM_NL; l++) {
+            float acc = 0.0f;
+            for (int j = 0; j < MM_NJ; j++) {
+                STREAM_POP_0(t.u);
+                acc += t.f * MM_C_(j,l);
+            }
+            d.f = acc;
+            STREAM_PUSH_0(d.u);
+        }
+    return wait_done(STATUS_DONE_IN0 | STATUS_DONE_OUT0);
+}
+
+static int mm_se_pw(void)
+{
+    int r = mm_se_pass1_pw();    if (r) return 1;
+    r     = mm_se_pass2_pw();    if (r) return 2;
+    return 0;
+}
+
 static void do_2mm(void)
 {
     uint32_t c0, c1, i0, i1;
+    (void)c0; (void)c1; (void)i0; (void)i1;
+    /* Volatile sink defeats GCC DCE on mm_baseline's K2 pass. mm_D is
+     * otherwise unobserved when mm_se_pw is not compiled in (variant-
+     * gated builds), and -O1 then eliminates the entire K2 loop. The
+     * sink reads mm_D's last element AFTER bench_record so it does not
+     * pollute the cycle count; same pattern as _gemm_sink. */
+    static volatile float _mm_sink;
+    (void)_mm_sink;
+#if BENCH_DO_BL
     mm_init();
     c0 = bench_cycle(); i0 = bench_instret();
     mm_baseline();
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0x2EEE0001u, c1 - c0, i1 - i0);
-
+    _mm_sink = MM_D_(MM_NI - 1, MM_NL - 1);
+#endif
+#if BENCH_DO_SE
     mm_init();
     c0 = bench_cycle(); i0 = bench_instret();
     int err = mm_se();
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0x2EEE0002u | (err << 28), c1 - c0, i1 - i0);
+    _mm_sink = MM_D_(MM_NI - 1, MM_NL - 1);
+#endif
+#if BENCH_DO_PW
+    mm_init();
+    c0 = bench_cycle(); i0 = bench_instret();
+    int err_pw = mm_se_pw();
+    c1 = bench_cycle(); i1 = bench_instret();
+    bench_record(0x2EEE0003u | (err_pw << 28), c1 - c0, i1 - i0);
+    _mm_sink = MM_D_(MM_NI - 1, MM_NL - 1);
+#endif
 }
 #endif /* BENCH_2MM */
 
@@ -642,14 +1105,36 @@ static void do_2mm(void)
  *      N elements per output ROW (i index), then computes N-2 cells.      *
  * ══════════════════════════════════════════════════════════════════════ */
 #ifdef BENCH_JAC2D
-#define J2_N      30  /* PolyBench-MINI */
-#define J2_T      20  /* PolyBench-MINI */
+/* jac2d: grid is N×N; two grids (A, B) padded to NPAD column stride.
+ * MEDIUM (N=250, T=100) requires ~492 KB with NPAD=252 padding; just fits
+ * within 512 KB L2 but leaves little room for code/heap. */
+#if defined(DATASET_MEDIUM)
+#define J2_N      250
+#define J2_T      100
+#elif defined(DATASET_SMALL)
+#define J2_N      90
+#define J2_T      40
+#else  /* MINI */
+#define J2_N      30
+#define J2_T      20
+#endif
+/* J2_NPAD = 32 = smallest multiple of 4 ≥ J2_N. Row stride must be a
+ * multiple of 16 bytes for the SE write FSM (4-word burst = 16B; A3
+ * asserts first-burst addr is 16B aligned, AND subsequent bursts within
+ * the same stream inherit the +16B step). With raw J2_N=30, row stride
+ * = 120 mod 16 = 8 — odd rows would land at offsets 4 mod 16.
+ * NPAD=32 → row stride = 128 = 0 mod 16. Inner cells [1..28] start at
+ * dst[i][1], so the storage is also shifted +3 floats so &dst[1][1] is
+ * 16B aligned. Logical N=30 unchanged. */
+#define J2_NPAD   (((J2_N) + 3) & ~3)  /* J2_N rounded up to next multiple of 4 */
 
-static float j2_A[J2_N * J2_N];
-static float j2_B[J2_N * J2_N];
+static float j2_A_storage[J2_N * J2_NPAD + 3] __attribute__((aligned(16)));
+static float j2_B_storage[J2_N * J2_NPAD + 3] __attribute__((aligned(16)));
+#define j2_A (&j2_A_storage[3])
+#define j2_B (&j2_B_storage[3])
 
-#define J2_A_(i,j) j2_A[(i) * J2_N + (j)]
-#define J2_B_(i,j) j2_B[(i) * J2_N + (j)]
+#define J2_A_(i,j) j2_A[(i) * J2_NPAD + (j)]
+#define J2_B_(i,j) j2_B[(i) * J2_NPAD + (j)]
 
 static void j2_init(void)
 {
@@ -711,7 +1196,7 @@ static int j2_se_full_pass(const float *src, float *dst)
 {
     static float buf[3][J2_N];
     cfg_in0((uint32_t)src, 2, J2_N, J2_N - 2, 0,
-                              4, J2_N * 4, 0,
+                              4, J2_NPAD * 4, 0,
                               3, 1, MAX_DIM);
     se_wr(SE_CTRL, CTRL_CFG_IN0);
     se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_START);
@@ -744,20 +1229,104 @@ static int j2_se(void)
     return 0;
 }
 
+/* SE-read+write: out0 streams dst[1..N-2][1..N-2] = 28×28 = 784 elements.
+ * Row stride = J2_NPAD*4 = 128 (16B-multiple), base = &dst[1*NPAD+1] which
+ * sits at 16B-aligned offset from j2_*_storage (12 + 132 = 144). */
+static int j2_se_full_pass_pw(const float *src, float *dst)
+{
+    static float buf[3][J2_N];
+    cfg_in0((uint32_t)src, 2, J2_N, J2_N - 2, 0,
+                              4, J2_NPAD * 4, 0,
+                              3, 1, MAX_DIM);
+    cfg_out0((uint32_t)&dst[J2_NPAD + 1], 2,
+                              J2_N - 2, J2_N - 2, 0,
+                              4, J2_NPAD * 4, 0,
+                              1, 1, MAX_DIM);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_OUT0);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_OUT0 | CTRL_START);
+
+    const float fifth = 1.0f / 5.0f;
+    f2u_t v, w;
+    for (int i = 1; i < J2_N - 1; i++) {
+        for (int r = 0; r < 3; r++)
+            for (int j = 0; j < J2_N; j++) {
+                STREAM_POP_0(v.u);
+                buf[r][j] = v.f;
+            }
+        for (int j = 1; j < J2_N - 1; j++) {
+            w.f = (buf[0][j] + buf[2][j]
+                 + buf[1][j-1] + buf[1][j+1]
+                 + buf[1][j]) * fifth;
+            STREAM_PUSH_0(w.u);
+        }
+    }
+    return wait_done(STATUS_DONE_IN0 | STATUS_DONE_OUT0);
+}
+
+/* Soft re-arm: only rewrite the two base addresses, reuse all other descriptor
+ * fields. Cuts per-pass MMIO overhead in ~half — even more important here
+ * because jac2d's pain is precisely the re-arm cost. */
+static int j2_se_fast_pass_pw(const float *src, float *dst)
+{
+    static float buf[3][J2_N];
+    se_wr(SE_IN0_BASE_ADDR,  (uint32_t)src);
+    se_wr(SE_OUT0_BASE_ADDR, (uint32_t)&dst[J2_NPAD + 1]);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_OUT0 | CTRL_START);
+
+    const float fifth = 1.0f / 5.0f;
+    f2u_t v, w;
+    for (int i = 1; i < J2_N - 1; i++) {
+        for (int r = 0; r < 3; r++)
+            for (int j = 0; j < J2_N; j++) {
+                STREAM_POP_0(v.u);
+                buf[r][j] = v.f;
+            }
+        for (int j = 1; j < J2_N - 1; j++) {
+            w.f = (buf[0][j] + buf[2][j]
+                 + buf[1][j-1] + buf[1][j+1]
+                 + buf[1][j]) * fifth;
+            STREAM_PUSH_0(w.u);
+        }
+    }
+    return wait_done(STATUS_DONE_IN0 | STATUS_DONE_OUT0);
+}
+
+static int j2_se_pw(void)
+{
+    if (j2_se_full_pass_pw(j2_A, j2_B)) return 1;
+    if (j2_se_fast_pass_pw(j2_B, j2_A)) return 2;
+    for (int t = 1; t < J2_T; t++) {
+        if (j2_se_fast_pass_pw(j2_A, j2_B)) return 1;
+        if (j2_se_fast_pass_pw(j2_B, j2_A)) return 2;
+    }
+    return 0;
+}
+
 static void do_jac2d(void)
 {
     uint32_t c0, c1, i0, i1;
+    (void)c0; (void)c1; (void)i0; (void)i1;
+#if BENCH_DO_BL
     j2_init();
     c0 = bench_cycle(); i0 = bench_instret();
     j2_baseline();
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0x1AC20001u, c1 - c0, i1 - i0);
-
+#endif
+#if BENCH_DO_SE
     j2_init();
     c0 = bench_cycle(); i0 = bench_instret();
     int err = j2_se();
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0x1AC20002u | (err << 28), c1 - c0, i1 - i0);
+#endif
+#if BENCH_DO_PW
+    j2_init();
+    c0 = bench_cycle(); i0 = bench_instret();
+    int err_pw = j2_se_pw();
+    c1 = bench_cycle(); i1 = bench_instret();
+    bench_record(0x1AC20003u | (err_pw << 28), c1 - c0, i1 - i0);
+#endif
 }
 #endif /* BENCH_JAC2D */
 
