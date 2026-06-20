@@ -19,7 +19,8 @@ SVLIB   ?= ../rtl/tb/remote_bitbang/librbs
 
 ARCH    = rv32imfcxpulpv2
 CFLAGS  = -march=$(ARCH) -mabi=ilp32 -O1 -g -nostdlib -static \
-          -ffreestanding -Wall -Wno-unused-function
+          -ffreestanding -Wall -Wno-unused-function \
+          -ffp-contract=off
 
 INCS    = -I$(RISCV)/riscv32-unknown-elf/include
 LIBS    = -L$(RISCV)/riscv32-unknown-elf/lib -lc -lm -lgcc
@@ -160,6 +161,8 @@ ifeq ($(VARIANT),bl)
     VARIANT_DEF = -DBENCH_VARIANT_BL_ONLY
 else ifeq ($(VARIANT),se)
     VARIANT_DEF = -DBENCH_VARIANT_SE_ONLY
+else ifeq ($(VARIANT),pws)
+    VARIANT_DEF = -DBENCH_VARIANT_PWS_ONLY
 else
     VARIANT_DEF =
 endif
@@ -167,12 +170,12 @@ CFLAGS += $(VARIANT_DEF)
 
 sim_trace: $(HEX)
 	@if [ -z "$(KERNEL)" ] || [ -z "$(DATASET)" ]; then \
-	    echo "ERROR: sim_trace requires KERNEL=<name> DATASET=<size> VARIANT=<bl|se>"; \
+	    echo "ERROR: sim_trace requires KERNEL=<name> DATASET=<size> VARIANT=<bl|se|pws>"; \
 	    echo "Example: make -f Makefile.se_smoke APP=se_bench KERNEL=gemm DATASET=MINI VARIANT=se sim_trace"; \
 	    exit 1; \
 	fi
-	@if [ "$(VARIANT)" != "bl" ] && [ "$(VARIANT)" != "se" ]; then \
-	    echo "ERROR: VARIANT must be 'bl' or 'se', got '$(VARIANT)'"; \
+	@if [ "$(VARIANT)" != "bl" ] && [ "$(VARIANT)" != "se" ] && [ "$(VARIANT)" != "pws" ]; then \
+	    echo "ERROR: VARIANT must be 'bl', 'se', or 'pws', got '$(VARIANT)'"; \
 	    exit 1; \
 	fi
 	cd $(SIM_DIR) && mkdir -p vectors && \

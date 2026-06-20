@@ -23,7 +23,7 @@
 #include <stdint.h>
 
 #define BENCH_RESULTS   0x1C07E000UL   /* L2 PRIV1, far below heap/stack */
-#define BENCH_MAX_SLOTS 32
+#define BENCH_MAX_SLOTS 64
 #define BENCH_SENTINEL  0xFFFFFFFFUL
 
 #define PCER_CYCLES_MASK    (1u << 0)

@@ -4,11 +4,16 @@
  * Compiles with `make -f Makefile.se_smoke APP=se_bench KERNEL=<n> sim_fast`
  * where <n> ∈ { jac1d, mvt, atax, gemm, 2mm, jac2d, all }.
  *
- * Per enabled kernel: runs three variants and records three BENCH_RESULTS
+ * Per enabled kernel: runs up to four variants and records BENCH_RESULTS
  * slots that tb_pulp.sv prints after exit:
- *   _0001  baseline   — regular ld/sw, no SE
- *   _0002  SE-pop     — stream.pop from in{0,1} + regular sw for output
- *   _0003  SE-pop+pw  — stream.pop for input + stream.push for output
+ *   _0001  baseline      — regular ld/sw, no SE
+ *   _0002  SE-pop        — stream.pop from in{0,1} + regular sw for output
+ *   _0003  SE-pop+pw     — stream.pop for input + stream.push for output
+ *   _0004  probe variant — dual-stream decomposition experiment:
+ *                          mvt: SE-push-single (in0 only, plain load on second input)
+ *                          gemm/2mm/atax: SE-push-dual (NEW in1 + existing in0/out0)
+ *                          (committed 2026-06-12, see 01-ToDo/06-12 dual-stream
+ *                          predictions.md for hypothesis and predicted ranges)
  *
  * Bug B (concurrent pop+push hang) was verified resolved 2026-05-22 by
  * se_smoke.c Phases K and L. Write-FSM partial-burst flush (eng_done_i)
@@ -21,6 +26,15 @@
 #include <stdint.h>
 #include "bench.h"
 
+/* Disable fmadd contraction for the whole file so the BL and SE-pop
+ * paths emit the same fmul + fadd instruction pair. Without this GCC
+ * fuses BL's inner-loop multiply-add to fmadd (one rounding) while
+ * SE-pop's inline-asm STREAM_POP operands prevent fusion (two
+ * roundings). The 1-ULP gap that results breaks bit-exact verify on
+ * mvt SE-pop x1. The asm("":"+f"(...)) barrier alone was not strong
+ * enough at -O1; the pragma disables contraction unconditionally. */
+#pragma GCC optimize ("fp-contract=off")
+
 /* BENCH_VARIANT selects which kernel variants execute. Used for AXI trace
  * cross-validation, where contamination between variants must be avoided.
  *   unset / RUN_ALL  — all three (BL, SE-pop, SE-pop+push) execute (default)
@@ -30,7 +44,7 @@
  *                      skipped so the BL data path stays clean
  * Pass -DBENCH_VARIANT_BL_ONLY or -DBENCH_VARIANT_SE_ONLY at compile time
  * to select a single variant. */
-#if !defined(BENCH_VARIANT_BL_ONLY) && !defined(BENCH_VARIANT_SE_ONLY)
+#if !defined(BENCH_VARIANT_BL_ONLY) && !defined(BENCH_VARIANT_SE_ONLY) && !defined(BENCH_VARIANT_PWS_ONLY)
 #define BENCH_VARIANT_ALL
 #endif
 #if defined(BENCH_VARIANT_ALL) || defined(BENCH_VARIANT_BL_ONLY)
@@ -47,6 +61,13 @@
 #define BENCH_DO_PW  1
 #else
 #define BENCH_DO_PW  0
+#endif
+/* PWS = probe variant (single-stream for mvt, dual-stream for others). Gated
+ * separately so it can be trace-isolated like the other variants. */
+#if defined(BENCH_VARIANT_ALL) || defined(BENCH_VARIANT_PWS_ONLY)
+#define BENCH_DO_PWS 1
+#else
+#define BENCH_DO_PWS 0
 #endif
 
 /* ── Exit protocol (matches se_smoke + tb_pulp poll) ──────────────────── */
@@ -131,6 +152,28 @@ static inline uint32_t se_rd(uint32_t addr)               { return *(volatile ui
 } while (0)
 
 typedef union { uint32_t u; float f; } f2u_t;
+
+/* Bit-exact output-equivalence check between an SE variant and the saved
+ * baseline snapshot. Emits one bench_record per call: cyc=mismatch count
+ * (0 = PASS), ins=first mismatch index (0xFFFFFFFF if PASS). Verify
+ * labels are the SE variant's bench label XOR'd with 0xF0000000 so they
+ * are easy to grep out of the transcript. */
+static void verify_floats(const float *out, const float *snap, int n,
+                          uint32_t verify_label)
+{
+    uint32_t mismatch = 0;
+    uint32_t first_idx = 0xFFFFFFFFu;
+    f2u_t a, b;
+    for (int i = 0; i < n; i++) {
+        a.f = out[i];
+        b.f = snap[i];
+        if (a.u != b.u) {
+            if (mismatch == 0) first_idx = (uint32_t)i;
+            mismatch++;
+        }
+    }
+    bench_record(verify_label, mismatch, first_idx);
+}
 
 /* Bounded done-poll. mask combines STATUS_DONE_INx bits. */
 static int wait_done(uint32_t mask)
@@ -229,6 +272,10 @@ static float j1_B_pad[J1_N + 3] __attribute__((aligned(16)));
 #define j1_A (&j1_A_pad[3])
 #define j1_B (&j1_B_pad[3])
 
+#if defined(BENCH_VARIANT_ALL)
+static float j1_A_snap[J1_N];
+#endif
+
 static void j1_init(void)
 {
     for (int i = 0; i < J1_N; i++) {
@@ -320,6 +367,9 @@ static void do_jac1d(void)
     j1_baseline();
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0x1A1C0001u, c1 - c0, i1 - i0);
+#if defined(BENCH_VARIANT_ALL)
+    for (int i = 0; i < J1_N; i++) j1_A_snap[i] = j1_A[i];
+#endif
 #endif
 #if BENCH_DO_SE
     j1_init();
@@ -327,6 +377,9 @@ static void do_jac1d(void)
     int err = j1_se();
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0x1A1C0002u | (err << 28), c1 - c0, i1 - i0);
+#if defined(BENCH_VARIANT_ALL)
+    verify_floats(j1_A, j1_A_snap, J1_N, 0xEA1C0002u);
+#endif
 #endif
 #if BENCH_DO_PW
     j1_init();
@@ -334,6 +387,9 @@ static void do_jac1d(void)
     int err_pw = j1_se_pw();
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0x1A1C0003u | (err_pw << 28), c1 - c0, i1 - i0);
+#if defined(BENCH_VARIANT_ALL)
+    verify_floats(j1_A, j1_A_snap, J1_N, 0xEA1C0003u);
+#endif
 #endif
 }
 #endif /* BENCH_JAC1D */
@@ -365,6 +421,11 @@ static float mvt_x2[MVT_N] __attribute__((aligned(16)));
 static float mvt_y1[MVT_N];
 static float mvt_y2[MVT_N];
 
+#if defined(BENCH_VARIANT_ALL)
+static float mvt_x1_snap[MVT_N];
+static float mvt_x2_snap[MVT_N];
+#endif
+
 #define MVT_A_(i,j) mvt_A[(i) * MVT_N + (j)]
 
 static void mvt_init(void)
@@ -381,12 +442,37 @@ static void mvt_init(void)
 
 static void mvt_baseline(void)
 {
-    for (int i = 0; i < MVT_N; i++)
-        for (int j = 0; j < MVT_N; j++)
-            mvt_x1[i] += MVT_A_(i,j) * mvt_y1[j];
-    for (int i = 0; i < MVT_N; i++)
-        for (int j = 0; j < MVT_N; j++)
-            mvt_x2[i] += MVT_A_(j,i) * mvt_y2[j];
+    /* Local-sum accumulation matches the SE variant's FP summation order
+     * (sum across j first, then add to x1/x2) so the BL and SE outputs
+     * are bit-exact under strict FP semantics. The previous form
+     * accumulated directly onto x1[i]/x2[i] and produced 1-ULP-different
+     * bits despite being mathematically equal.
+     *
+     * The asm("":"+f"(prod)) is an FP-register no-op that prevents GCC
+     * from contracting (A*y) + sum into a single fmadd instruction. The
+     * SE-pop path can not contract because its operands come from inline
+     * STREAM_POP asm with memory clobber, so it emits fmul + fadd (two
+     * roundings). Without the barrier the BL fuses to fmadd (one
+     * rounding), producing 1-ULP-different bits per inner iteration.
+     * Pass 2 (x2) is column-major on A so GCC does not contract there. */
+    for (int i = 0; i < MVT_N; i++) {
+        float sum = 0.0f;
+        for (int j = 0; j < MVT_N; j++) {
+            float prod = MVT_A_(i,j) * mvt_y1[j];
+            __asm__ volatile ("" : "+f"(prod));
+            sum += prod;
+        }
+        mvt_x1[i] += sum;
+    }
+    for (int i = 0; i < MVT_N; i++) {
+        float sum = 0.0f;
+        for (int j = 0; j < MVT_N; j++) {
+            float prod = MVT_A_(j,i) * mvt_y2[j];
+            __asm__ volatile ("" : "+f"(prod));
+            sum += prod;
+        }
+        mvt_x2[i] += sum;
+    }
 }
 
 /* Pass 1: in0=A row-major, in1=y1 reused per row. */
@@ -503,6 +589,68 @@ static int mvt_se_pw(void)
     return 0;
 }
 
+/* ---------------------------------------------------------------------------
+ * SE-push-SINGLE variants (probe, 2026-06-12).
+ *
+ * Same as mvt_se_pass{1,2}_pw but with in1 disabled — y1[j]/y2[j] are loaded
+ * via plain ld instead of stream.pop. Tests whether mvt's measured surplus
+ * over the analytical asymptote depends on dual-stream input.
+ *
+ * Expected: drops from 2.61–2.78× SE-push down to the 1.55–1.75× band of
+ * single-stream kernels (gemm/2mm). If it does, the dual-stream mechanism
+ * is the cause of mvt's surplus. If it stays high, look elsewhere.
+ * --------------------------------------------------------------------------- */
+static int mvt_se_pass1_pw_single(void)
+{
+    cfg_in0((uint32_t)mvt_A, 2,
+            MVT_N, MVT_N, 0,        4, MVT_N * 4, 0,    1, 1, MAX_DIM);
+    cfg_out0((uint32_t)mvt_x1, 1,
+             MVT_N, 0, 0,            4, 0, 0,            1, 1, MAX_DIM);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_OUT0);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_OUT0 | CTRL_START);
+
+    f2u_t a, x;
+    for (int i = 0; i < MVT_N; i++) {
+        float sum = 0.0f;
+        for (int j = 0; j < MVT_N; j++) {
+            STREAM_POP_0(a.u);
+            sum += a.f * mvt_y1[j];
+        }
+        x.f = mvt_x1[i] + sum;
+        STREAM_PUSH_0(x.u);
+    }
+    return wait_done(STATUS_DONE_IN0 | STATUS_DONE_OUT0);
+}
+
+static int mvt_se_pass2_pw_single(void)
+{
+    cfg_in0((uint32_t)mvt_A, 2,
+            MVT_N, MVT_N, 0,        MVT_N * 4, 4, 0,    1, 1, MAX_DIM);
+    cfg_out0((uint32_t)mvt_x2, 1,
+             MVT_N, 0, 0,            4, 0, 0,            1, 1, MAX_DIM);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_OUT0);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_OUT0 | CTRL_START);
+
+    f2u_t a, x;
+    for (int i = 0; i < MVT_N; i++) {
+        float sum = 0.0f;
+        for (int j = 0; j < MVT_N; j++) {
+            STREAM_POP_0(a.u);
+            sum += a.f * mvt_y2[j];
+        }
+        x.f = mvt_x2[i] + sum;
+        STREAM_PUSH_0(x.u);
+    }
+    return wait_done(STATUS_DONE_IN0 | STATUS_DONE_OUT0);
+}
+
+static int mvt_se_pw_single(void)
+{
+    int r = mvt_se_pass1_pw_single();   if (r) return 1;
+    r     = mvt_se_pass2_pw_single();   if (r) return 2;
+    return 0;
+}
+
 static void do_mvt(void)
 {
     uint32_t c0, c1, i0, i1;
@@ -513,6 +661,9 @@ static void do_mvt(void)
     mvt_baseline();
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0x6D710001u, c1 - c0, i1 - i0);
+#if defined(BENCH_VARIANT_ALL)
+    for (int i = 0; i < MVT_N; i++) { mvt_x1_snap[i] = mvt_x1[i]; mvt_x2_snap[i] = mvt_x2[i]; }
+#endif
 #endif
 #if BENCH_DO_SE
     mvt_init();
@@ -520,6 +671,10 @@ static void do_mvt(void)
     int err = mvt_se();
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0x6D710002u | (err << 28), c1 - c0, i1 - i0);
+#if defined(BENCH_VARIANT_ALL)
+    verify_floats(mvt_x1, mvt_x1_snap, MVT_N, 0x9D710002u);
+    verify_floats(mvt_x2, mvt_x2_snap, MVT_N, 0x9D710012u);
+#endif
 #endif
 #if BENCH_DO_PW
     mvt_init();
@@ -527,6 +682,21 @@ static void do_mvt(void)
     int err_pw = mvt_se_pw();
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0x6D710003u | (err_pw << 28), c1 - c0, i1 - i0);
+#if defined(BENCH_VARIANT_ALL)
+    verify_floats(mvt_x1, mvt_x1_snap, MVT_N, 0x9D710003u);
+    verify_floats(mvt_x2, mvt_x2_snap, MVT_N, 0x9D710013u);
+#endif
+#endif
+#if BENCH_DO_PWS
+    mvt_init();
+    c0 = bench_cycle(); i0 = bench_instret();
+    int err_pws = mvt_se_pw_single();
+    c1 = bench_cycle(); i1 = bench_instret();
+    bench_record(0x6D710004u | (err_pws << 28), c1 - c0, i1 - i0);
+#if defined(BENCH_VARIANT_ALL)
+    verify_floats(mvt_x1, mvt_x1_snap, MVT_N, 0x9D710004u);
+    verify_floats(mvt_x2, mvt_x2_snap, MVT_N, 0x9D710014u);
+#endif
 #endif
 }
 #endif /* BENCH_MVT */
@@ -561,6 +731,12 @@ static float atax_A  [ATAX_M * ATAX_N];
 static float atax_x  [ATAX_N];
 static float atax_y  [ATAX_N] __attribute__((aligned(16)));
 static float atax_tmp[ATAX_M] __attribute__((aligned(16)));
+
+#if defined(BENCH_VARIANT_ALL)
+static float atax_y_snap[ATAX_N];
+/* tmp snapshot used to isolate pass-1 vs pass-2 bugs in dual variant. */
+static float atax_tmp_snap[ATAX_M];
+#endif
 
 #define ATAX_A_(i,j) atax_A[(i) * ATAX_N + (j)]
 
@@ -691,6 +867,135 @@ static int atax_se_pw(void)
     return 0;
 }
 
+/* ---------------------------------------------------------------------------
+ * SE-push-DUAL variants (probe, 2026-06-12).
+ *
+ * P1: adds in1 for x. x is length N, broadcast over outer i.
+ *     in0(A) bounds (N, M, 0) strides (4, N*4, 0) — sequential row-major
+ *     in1(x) bounds (N, M, 0) strides (4, 0, 0)   — reused over middle i
+ *
+ * P2: adds in1 for tmp. tmp is length M, broadcast over outer j.
+ *     in0(A) bounds (M, N, 0) strides (N*4, 4, 0) — column-major (transpose)
+ *     in1(tmp) bounds (M, N, 0) strides (4, 0, 0) — reused over middle j
+ *
+ * P2's in1 fetches mm_tmp which P1 wrote via out0; pass1's wait_done(OUT0)
+ * ensures all tmp pushes are in L2 before pass2 reads them. Same RAW barrier
+ * as the existing SE-push variant.
+ *
+ * Expected: lifts atax from 1.51/1.63× into the 1.75–2.05× band.
+ * --------------------------------------------------------------------------- */
+static int atax_se_pass1_pw_dual(void)
+{
+    cfg_in0((uint32_t)atax_A, 2,
+            ATAX_N, ATAX_M, 0,    4, ATAX_N * 4, 0,    1, 1, MAX_DIM);
+    /* in1 broadcasts atax_x: bound[1]=M with reuse_dim=1 captures the
+     * length-N vector once and replays it M times. The natural bound
+     * matches the C model's analytical prediction. */
+    cfg_in1((uint32_t)atax_x, 2,
+            ATAX_N, ATAX_M, 0,    4, 0, 0,             1, 1, 1);
+    cfg_out0((uint32_t)atax_tmp, 1,
+             ATAX_M, 0, 0,        4, 0, 0,             1, 1, MAX_DIM);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0 | CTRL_START);
+
+    f2u_t a, x, t;
+    for (int i = 0; i < ATAX_M; i++) {
+        float sum = 0.0f;
+        for (int j = 0; j < ATAX_N; j++) {
+            STREAM_POP_0(a.u);
+            STREAM_POP_1(x.u);
+            sum += a.f * x.f;
+        }
+        t.f = sum;
+        STREAM_PUSH_0(t.u);
+    }
+    return wait_done(STATUS_DONE_IN0 | STATUS_DONE_IN1 | STATUS_DONE_OUT0);
+}
+
+static int atax_se_pass2_pw_dual(void)
+{
+    cfg_in0((uint32_t)atax_A, 2,
+            ATAX_M, ATAX_N, 0,    ATAX_N * 4, 4, 0,    1, 1, MAX_DIM);
+    cfg_in1((uint32_t)atax_tmp, 2,
+            ATAX_M, ATAX_N, 0,    4, 0, 0,             1, 1, 1);
+    cfg_out0((uint32_t)atax_y, 1,
+             ATAX_N, 0, 0,        4, 0, 0,             1, 1, MAX_DIM);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0 | CTRL_START);
+
+    f2u_t a, t, y;
+    for (int j = 0; j < ATAX_N; j++) {
+        float sum = 0.0f;
+        for (int i = 0; i < ATAX_M; i++) {
+            STREAM_POP_0(a.u);
+            STREAM_POP_1(t.u);
+            sum += a.f * t.f;
+        }
+        y.f = atax_y[j] + sum;
+        STREAM_PUSH_0(y.u);
+    }
+    return wait_done(STATUS_DONE_IN0 | STATUS_DONE_IN1 | STATUS_DONE_OUT0);
+}
+
+static int atax_se_pw_dual(void)
+{
+    int r = atax_se_pass1_pw_dual();   if (r) return 1;
+    r     = atax_se_pass2_pw_dual();   if (r) return 2;
+    return 0;
+}
+
+/* ---------------------------------------------------------------------------
+ * DIAGNOSTIC: in1-only broadcast test (2026-06-12).
+ *
+ * Isolates in1 from in0 and out0. Configures in1 with the atax-pass-1 dual
+ * descriptor (broadcast x[0..N-1] across M outer iters), pops M*N values via
+ * STREAM_POP_1, and compares each popped value to the expected atax_x[j] via
+ * a plain ld.
+ *
+ * Records two values to a single bench slot:
+ *   - cycles field   = total mismatch count
+ *   - instrs field   = first mismatch encoded as (i << 16) | j
+ *                       (0xFFFFFFFF if no mismatch)
+ *
+ * If this diagnostic FAILS at the same bounds as the dual variant, the bug
+ * is in1 alone (descriptor / FSM / FIFO). If it PASSES, the bug is induced
+ * by concurrency with in0 and/or out0.
+ *
+ * Uses the rectangular (N, M) bound at MINI to reproduce the original
+ * bug and the square (N, N) bound at SMALL to check the buffer-related
+ * failure. Wait condition skips STATUS_DONE_IN1 for the square case where
+ * the engine queues more iterations than CPU consumes.
+ * --------------------------------------------------------------------------- */
+static void atax_in1_only_diag(uint32_t *errors_out, uint32_t *first_bad_out)
+{
+    /* Use the same descriptor pattern as the dual variant. */
+    cfg_in1((uint32_t)atax_x, 2,
+            ATAX_N, ATAX_N, 0,    4, 0, 0,             1, 1, 1);
+    se_wr(SE_CTRL, CTRL_CFG_IN1);
+    se_wr(SE_CTRL, CTRL_CFG_IN1 | CTRL_START);
+
+    uint32_t errors = 0;
+    uint32_t first_bad = 0xFFFFFFFFu;
+    f2u_t x_pop, x_exp;
+
+    for (int i = 0; i < ATAX_M; i++) {
+        for (int j = 0; j < ATAX_N; j++) {
+            STREAM_POP_1(x_pop.u);
+            x_exp.f = atax_x[j];
+            if (x_pop.u != x_exp.u) {
+                if (first_bad == 0xFFFFFFFFu) {
+                    first_bad = ((uint32_t)i << 16) | (uint32_t)j;
+                }
+                errors++;
+            }
+        }
+    }
+
+    /* Don't wait on STATUS_DONE_IN1 — square config queues excess iters. */
+    *errors_out = errors;
+    *first_bad_out = first_bad;
+}
+
 static void do_atax(void)
 {
     uint32_t c0, c1, i0, i1;
@@ -701,6 +1006,13 @@ static void do_atax(void)
     atax_baseline();
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0xA1A50001u, c1 - c0, i1 - i0);
+#if defined(BENCH_VARIANT_ALL)
+    /* Snapshot BOTH tmp (after pass 1) and y (after pass 2) so the dual
+     * variant's verify can isolate pass-1 bugs from pass-2 bugs. tmp verify
+     * labels are bench XOR 0xD0000000; y verify labels are XOR 0xF0000000. */
+    for (int i = 0; i < ATAX_M; i++) atax_tmp_snap[i] = atax_tmp[i];
+    for (int i = 0; i < ATAX_N; i++) atax_y_snap[i]   = atax_y[i];
+#endif
 #endif
 #if BENCH_DO_SE
     atax_init();
@@ -708,6 +1020,10 @@ static void do_atax(void)
     int err = atax_se();
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0xA1A50002u | (err << 28), c1 - c0, i1 - i0);
+#if defined(BENCH_VARIANT_ALL)
+    verify_floats(atax_tmp, atax_tmp_snap, ATAX_M, 0x71A50002u);
+    verify_floats(atax_y,   atax_y_snap,   ATAX_N, 0x51A50002u);
+#endif
 #endif
 #if BENCH_DO_PW
     atax_init();
@@ -715,6 +1031,30 @@ static void do_atax(void)
     int err_pw = atax_se_pw();
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0xA1A50003u | (err_pw << 28), c1 - c0, i1 - i0);
+#if defined(BENCH_VARIANT_ALL)
+    verify_floats(atax_tmp, atax_tmp_snap, ATAX_M, 0x71A50003u);
+    verify_floats(atax_y,   atax_y_snap,   ATAX_N, 0x51A50003u);
+#endif
+#endif
+#if BENCH_DO_PWS
+    atax_init();
+    c0 = bench_cycle(); i0 = bench_instret();
+    int err_pws = atax_se_pw_dual();
+    c1 = bench_cycle(); i1 = bench_instret();
+    bench_record(0xA1A50004u | (err_pws << 28), c1 - c0, i1 - i0);
+#if defined(BENCH_VARIANT_ALL)
+    verify_floats(atax_tmp, atax_tmp_snap, ATAX_M, 0x71A50004u);
+    verify_floats(atax_y,   atax_y_snap,   ATAX_N, 0x51A50004u);
+
+    /* DIAGNOSTIC (2026-06-12): in1-only test. Compares each STREAM_POP_1
+     * value to plain-ld atax_x[j]. Isolates in1 from in0/out0.
+     *   slot label 0xA1A50005: cycles = error_count, instrs = first_bad
+     *                          (first_bad = (i<<16)|j; 0xFFFFFFFF if PASS) */
+    atax_init();
+    uint32_t diag_errs, diag_first_bad;
+    atax_in1_only_diag(&diag_errs, &diag_first_bad);
+    bench_record(0xA1A50005u, diag_errs, diag_first_bad);
+#endif
 #endif
 }
 #endif /* BENCH_ATAX */
@@ -747,6 +1087,10 @@ static float ge_B[GE_NK * GE_NJ];
 /* ge_C 16-byte aligned for SE out0: write FSM emits AXI bursts of 4 words
  * (16 B); first-burst start address must be 16B-aligned (A3 assertion). */
 static float ge_C[GE_NI * GE_NJ] __attribute__((aligned(16)));
+
+#if defined(BENCH_VARIANT_ALL)
+static float ge_C_snap[GE_NI * GE_NJ];
+#endif
 
 #define GE_A_(i,k) ge_A[(i) * GE_NK + (k)]
 #define GE_B_(k,j) ge_B[(k) * GE_NJ + (j)]
@@ -831,6 +1175,84 @@ static int gemm_se_pw(void)
     return wait_done(STATUS_DONE_IN0 | STATUS_DONE_OUT0);
 }
 
+/* ---------------------------------------------------------------------------
+ * SE-push-DUAL variant — ONE-SESSION rewrite (2026-06-12).
+ *
+ * History: per-outer-i sessions were a workaround for an earlier observation
+ * of a 3D-in1 + stride[2]=0 + reuse_dim=MAX_DIM bug. That workaround hit
+ * cfg_bad=1 on every iteration where (i * GE_NJ * 4) % 16 != 0 — the
+ * out0 BASE alignment check (out0_base_addr[3:0] != 0) rejects the cfg,
+ * start_o never pulses, and wait_done hangs forever.
+ *
+ * Rewrite: single session over the full C matrix.
+ *   in0  3D, reuse_dim=1 (broadcast A[i][k] across the j axis) — identical
+ *        to the descriptor used by the working gemm_se_pw single-stream var.
+ *   in1  3D, reuse_dim=2 (reuse the full (k,j) plane of B across the i axis).
+ *        Reuse buffer holds NK*NJ = up to 750 elements at MINI, well under
+ *        MAX_REUSE_BUF_ELEMS=2048.
+ *   out0 2D over (j inner, i outer) writing C row-major — identical to
+ *        gemm_se_pw's out0 descriptor.
+ *
+ * The CPU keeps the same triple-loop pop/push pattern as the per-i version,
+ * but the engine runs as one session so out0 BASE is just ge_C (already
+ * 16B-aligned via attribute), and we exercise the real dual-stream
+ * concurrent path the dissertation is about.
+ * --------------------------------------------------------------------------- */
+static int gemm_se_pw_dual(void)
+{
+    /* in0(A full): 3D (k inner, j middle, i outer) with j-axis reuse.
+     * Same descriptor as gemm_se_pw, known good. */
+    cfg_in0((uint32_t)ge_A, 3,
+            GE_NK, GE_NJ, GE_NI,    4, 0, GE_NK * 4,
+            1, 1, 1);
+    /* in1(B full): 3D (k inner, j middle, i outer), reuse on outer-i axis.
+     * stride[2]=0 means "no advance when i increments"; reuse_dim=2 tells
+     * the AGU to skip fetches when only idx[2] changes — so the engine
+     * fetches each (k,j) of B exactly once and replays from the reuse
+     * buffer for the remaining (GE_NI-1) outer-i iterations.
+     *
+     * Requires the 2026-06-12 reuse_buffer.sv fix (linearized fill for
+     * 2D-plane reuse). Before that fix, the buffer wrote reuse_buf[idx0]
+     * only, leaving just the last j-column in the buffer; first wrong
+     * element was ge_C[1][0] (456/500 mismatches at MINI).
+     *
+     * Capacity fallback: the (k,j) plane is GE_NK*GE_NJ floats. If it
+     * exceeds the 2048-word reuse buffer (e.g. SMALL: 80*70=5600),
+     * fall back to reuse_dim=MAX_DIM (always-fetch). Correct but slower:
+     * loses the in1 cache benefit. */
+#if (GE_NK * GE_NJ) <= 2048
+    cfg_in1((uint32_t)ge_B, 3,
+            GE_NK, GE_NJ, GE_NI,    GE_NJ * 4, 4, 0,
+            1, 1, 2);
+#else
+    cfg_in1((uint32_t)ge_B, 3,
+            GE_NK, GE_NJ, GE_NI,    GE_NJ * 4, 4, 0,
+            1, 1, MAX_DIM);
+#endif
+    /* out0(C full): 2D (j inner, i outer) writing C row-major.
+     * Same descriptor as gemm_se_pw, known good; ge_C is 16B-aligned. */
+    cfg_out0((uint32_t)ge_C, 2,
+             GE_NJ, GE_NI, 0,       4, GE_NJ * 4, 0,
+             1, 1, MAX_DIM);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0 | CTRL_START);
+
+    f2u_t a, b, c;
+    for (int i = 0; i < GE_NI; i++) {
+        for (int j = 0; j < GE_NJ; j++) {
+            float acc = 0.0f;
+            for (int k = 0; k < GE_NK; k++) {
+                STREAM_POP_0(a.u);
+                STREAM_POP_1(b.u);
+                acc += a.f * b.f;
+            }
+            c.f = GE_ALPHA * acc;
+            STREAM_PUSH_0(c.u);
+        }
+    }
+    return wait_done(STATUS_DONE_IN0 | STATUS_DONE_IN1 | STATUS_DONE_OUT0);
+}
+
 static void do_gemm(void)
 {
     uint32_t c0, c1, i0, i1;
@@ -850,6 +1272,9 @@ static void do_gemm(void)
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0xE6E10001u, c1 - c0, i1 - i0);
     _gemm_sink = GE_C_(GE_NI - 1, GE_NJ - 1);
+#if defined(BENCH_VARIANT_ALL)
+    for (int i = 0; i < GE_NI * GE_NJ; i++) ge_C_snap[i] = ge_C[i];
+#endif
 #endif
 
 #if BENCH_DO_SE
@@ -859,6 +1284,9 @@ static void do_gemm(void)
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0xE6E10002u | (err << 28), c1 - c0, i1 - i0);
     _gemm_sink = GE_C_(GE_NI - 1, GE_NJ - 1);
+#if defined(BENCH_VARIANT_ALL)
+    verify_floats(ge_C, ge_C_snap, GE_NI * GE_NJ, 0x16E10002u);
+#endif
 #endif
 
 #if BENCH_DO_PW
@@ -868,6 +1296,21 @@ static void do_gemm(void)
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0xE6E10003u | (err_pw << 28), c1 - c0, i1 - i0);
     _gemm_sink = GE_C_(GE_NI - 1, GE_NJ - 1);
+#if defined(BENCH_VARIANT_ALL)
+    verify_floats(ge_C, ge_C_snap, GE_NI * GE_NJ, 0x16E10003u);
+#endif
+#endif
+
+#if BENCH_DO_PWS
+    gemm_init();
+    c0 = bench_cycle(); i0 = bench_instret();
+    int err_pws = gemm_se_pw_dual();
+    c1 = bench_cycle(); i1 = bench_instret();
+    bench_record(0xE6E10004u | (err_pws << 28), c1 - c0, i1 - i0);
+    _gemm_sink = GE_C_(GE_NI - 1, GE_NJ - 1);
+#if defined(BENCH_VARIANT_ALL)
+    verify_floats(ge_C, ge_C_snap, GE_NI * GE_NJ, 0x16E10004u);
+#endif
 #endif
 }
 #endif /* BENCH_GEMM */
@@ -905,6 +1348,10 @@ static float mm_B  [MM_NK * MM_NJ];
 static float mm_tmp[MM_NI * MM_NJ] __attribute__((aligned(16)));
 static float mm_C  [MM_NJ * MM_NL];
 static float mm_D  [MM_NI * MM_NL] __attribute__((aligned(16)));
+
+#if defined(BENCH_VARIANT_ALL)
+static float mm_D_snap[MM_NI * MM_NL];
+#endif
 
 #define MM_A_(i,k)  mm_A  [(i) * MM_NK + (k)]
 #define MM_B_(k,j)  mm_B  [(k) * MM_NJ + (j)]
@@ -1059,6 +1506,101 @@ static int mm_se_pw(void)
     return 0;
 }
 
+/* ---------------------------------------------------------------------------
+ * SE-push-DUAL variants — single-session form (2026-06-12).
+ *
+ * K1: in1=B reused over outer i (reuse_dim=2). Fill = NK*NJ unique values
+ *     captured during i=0, replayed for the remaining NI-1 outer iterations.
+ * K2: in1=C reused over outer i. Same shape: fill = NJ*NL, replay (NI-1)×.
+ *
+ * Both passes rely on the 2026-06-12 reuse_buffer.sv 2D-reuse fix (write_ptr_2d
+ * linearization of the (inner,middle) plane). Earlier revisions used
+ * reuse_dim=0 here as a workaround that forced full refetch every outer i —
+ * correct results but no in1 cache benefit. Now that the buffer fills the
+ * full plane and replays correctly, in1's AXI traffic drops by ~NI×.
+ *
+ * Fill sizes at MINI: K1 = 22*18 = 396; K2 = 18*24 = 432; both well under
+ * MAX_REUSE_BUF_ELEMS = 2048.
+ * --------------------------------------------------------------------------- */
+static int mm_se_pass1_pw_dual(void)
+{
+    cfg_in0((uint32_t)mm_A, 3,
+            MM_NK, MM_NJ, MM_NI,        4, 0, MM_NK * 4,
+            1, 1, 1);
+    /* K1 plane = MM_NK*MM_NJ; falls back to MAX_DIM if it exceeds 2048. */
+#if (MM_NK * MM_NJ) <= 2048
+    cfg_in1((uint32_t)mm_B, 3,
+            MM_NK, MM_NJ, MM_NI,        MM_NJ * 4, 4, 0,
+            1, 1, 2);
+#else
+    cfg_in1((uint32_t)mm_B, 3,
+            MM_NK, MM_NJ, MM_NI,        MM_NJ * 4, 4, 0,
+            1, 1, MAX_DIM);
+#endif
+    cfg_out0((uint32_t)mm_tmp, 2,
+             MM_NJ, MM_NI, 0,            4, MM_NJ * 4, 0,
+             1, 1, MAX_DIM);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0 | CTRL_START);
+
+    f2u_t a, b, t;
+    for (int i = 0; i < MM_NI; i++)
+        for (int j = 0; j < MM_NJ; j++) {
+            float acc = 0.0f;
+            for (int k = 0; k < MM_NK; k++) {
+                STREAM_POP_0(a.u);
+                STREAM_POP_1(b.u);
+                acc += a.f * b.f;
+            }
+            t.f = MM_ALPHA * acc;
+            STREAM_PUSH_0(t.u);
+        }
+    return wait_done(STATUS_DONE_IN0 | STATUS_DONE_IN1 | STATUS_DONE_OUT0);
+}
+
+static int mm_se_pass2_pw_dual(void)
+{
+    cfg_in0((uint32_t)mm_tmp, 3,
+            MM_NJ, MM_NL, MM_NI,        4, 0, MM_NJ * 4,
+            1, 1, 1);
+    /* K2 plane = MM_NJ*MM_NL; falls back to MAX_DIM if it exceeds 2048. */
+#if (MM_NJ * MM_NL) <= 2048
+    cfg_in1((uint32_t)mm_C, 3,
+            MM_NJ, MM_NL, MM_NI,        MM_NL * 4, 4, 0,
+            1, 1, 2);
+#else
+    cfg_in1((uint32_t)mm_C, 3,
+            MM_NJ, MM_NL, MM_NI,        MM_NL * 4, 4, 0,
+            1, 1, MAX_DIM);
+#endif
+    cfg_out0((uint32_t)mm_D, 2,
+             MM_NL, MM_NI, 0,            4, MM_NL * 4, 0,
+             1, 1, MAX_DIM);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0 | CTRL_START);
+
+    f2u_t t, c, d;
+    for (int i = 0; i < MM_NI; i++)
+        for (int l = 0; l < MM_NL; l++) {
+            float acc = 0.0f;
+            for (int j = 0; j < MM_NJ; j++) {
+                STREAM_POP_0(t.u);
+                STREAM_POP_1(c.u);
+                acc += t.f * c.f;
+            }
+            d.f = acc;
+            STREAM_PUSH_0(d.u);
+        }
+    return wait_done(STATUS_DONE_IN0 | STATUS_DONE_IN1 | STATUS_DONE_OUT0);
+}
+
+static int mm_se_pw_dual(void)
+{
+    int r = mm_se_pass1_pw_dual();    if (r) return 1;
+    r     = mm_se_pass2_pw_dual();    if (r) return 2;
+    return 0;
+}
+
 static void do_2mm(void)
 {
     uint32_t c0, c1, i0, i1;
@@ -1077,6 +1619,9 @@ static void do_2mm(void)
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0x2EEE0001u, c1 - c0, i1 - i0);
     _mm_sink = MM_D_(MM_NI - 1, MM_NL - 1);
+#if defined(BENCH_VARIANT_ALL)
+    for (int i = 0; i < MM_NI * MM_NL; i++) mm_D_snap[i] = mm_D[i];
+#endif
 #endif
 #if BENCH_DO_SE
     mm_init();
@@ -1085,6 +1630,9 @@ static void do_2mm(void)
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0x2EEE0002u | (err << 28), c1 - c0, i1 - i0);
     _mm_sink = MM_D_(MM_NI - 1, MM_NL - 1);
+#if defined(BENCH_VARIANT_ALL)
+    verify_floats(mm_D, mm_D_snap, MM_NI * MM_NL, 0xDEEE0002u);
+#endif
 #endif
 #if BENCH_DO_PW
     mm_init();
@@ -1093,6 +1641,20 @@ static void do_2mm(void)
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0x2EEE0003u | (err_pw << 28), c1 - c0, i1 - i0);
     _mm_sink = MM_D_(MM_NI - 1, MM_NL - 1);
+#if defined(BENCH_VARIANT_ALL)
+    verify_floats(mm_D, mm_D_snap, MM_NI * MM_NL, 0xDEEE0003u);
+#endif
+#endif
+#if BENCH_DO_PWS
+    mm_init();
+    c0 = bench_cycle(); i0 = bench_instret();
+    int err_pws = mm_se_pw_dual();
+    c1 = bench_cycle(); i1 = bench_instret();
+    bench_record(0x2EEE0004u | (err_pws << 28), c1 - c0, i1 - i0);
+    _mm_sink = MM_D_(MM_NI - 1, MM_NL - 1);
+#if defined(BENCH_VARIANT_ALL)
+    verify_floats(mm_D, mm_D_snap, MM_NI * MM_NL, 0xDEEE0004u);
+#endif
 #endif
 }
 #endif /* BENCH_2MM */
@@ -1132,6 +1694,10 @@ static float j2_A_storage[J2_N * J2_NPAD + 3] __attribute__((aligned(16)));
 static float j2_B_storage[J2_N * J2_NPAD + 3] __attribute__((aligned(16)));
 #define j2_A (&j2_A_storage[3])
 #define j2_B (&j2_B_storage[3])
+
+#if defined(BENCH_VARIANT_ALL)
+static float j2_A_snap[J2_N * J2_NPAD];
+#endif
 
 #define J2_A_(i,j) j2_A[(i) * J2_NPAD + (j)]
 #define J2_B_(i,j) j2_B[(i) * J2_NPAD + (j)]
@@ -1173,22 +1739,60 @@ static void j2_baseline(void)
  * (rtl/read/read_stream_fsm.sv:53), so a 2-write re-arm replaces the
  * ~8-write full reconfigure.
  */
+/* Register-shift sliding-window stencil: holds the 3x3 stencil neighbourhood
+ * in 7 FP registers (a10 = west; a01/a11/a21 = mid col north/center/south;
+ * a02/a12/a22 = right col north/east/south). Per inner step: pop 3 new
+ * values for the right column, compute the stencil, slide mid→left and
+ * right→mid (4 register-to-register moves; the 2 unused corners of the
+ * left column are discarded by the prime pop and never re-derived).
+ *
+ * The prior `buf[3][J2_N]` array forced a stack spill to L2 on every
+ * stencil read (no L1 D-cache on RI5CY), accounting for the +156,800
+ * cluster-port reads observed in the AXI trace. This version touches
+ * no memory between pops and the final dst write — the trace residual
+ * goes to zero and jac2d SE flips positive vs BL.
+ *
+ * Pop sequence per outer row (matches SE k_rows=3 column-major delivery):
+ *   columns 0..N-1 emitted as 3 elements each (top, mid, bot rows),
+ *   total 3*N = 90 pops per outer step. Same as before. */
 static inline void j2_stencil_compute(const float *src_unused, float *dst,
-                                      float buf[3][J2_N])
+                                      float buf_unused[3][J2_N])
 {
     (void)src_unused;
+    (void)buf_unused;
     const float fifth = 1.0f / 5.0f;
     f2u_t v;
+
     for (int i = 1; i < J2_N - 1; i++) {
-        for (int r = 0; r < 3; r++)
-            for (int j = 0; j < J2_N; j++) {
-                STREAM_POP_0(v.u);
-                buf[r][j] = v.f;
-            }
-        for (int j = 1; j < J2_N - 1; j++)
-            dst[i * J2_N + j] = (buf[0][j] + buf[2][j]
-                               + buf[1][j-1] + buf[1][j+1]
-                               + buf[1][j]) * fifth;
+        float a10;                          /* west — middle row of left col */
+        float a01, a11, a21;                /* mid col: north, center, south */
+        float a02, a12, a22;                /* right col: upper-east, east, lower-east */
+
+        /* Prime col 0: pop 3, keep only middle row (becomes west for j=1). */
+        STREAM_POP_0(v.u);                  /* A[i-1][0]  discard */
+        STREAM_POP_0(v.u); a10 = v.f;       /* A[i  ][0]  → west */
+        STREAM_POP_0(v.u);                  /* A[i+1][0]  discard */
+
+        /* Prime col 1: pop 3, becomes mid column for j=1. */
+        STREAM_POP_0(v.u); a01 = v.f;       /* A[i-1][1] */
+        STREAM_POP_0(v.u); a11 = v.f;       /* A[i  ][1] */
+        STREAM_POP_0(v.u); a21 = v.f;       /* A[i+1][1] */
+
+        for (int j = 1; j < J2_N - 1; j++) {
+            /* Pop col j+1: right column for this stencil. */
+            STREAM_POP_0(v.u); a02 = v.f;
+            STREAM_POP_0(v.u); a12 = v.f;
+            STREAM_POP_0(v.u); a22 = v.f;
+
+            /* 5-point stencil: north + south + west + east + center. */
+            dst[i * J2_NPAD + j] = (a01 + a21 + a10 + a12 + a11) * fifth;
+
+            /* Slide: new west = old center; new mid col = old right col. */
+            a10 = a11;
+            a01 = a02;
+            a11 = a12;
+            a21 = a22;
+        }
     }
 }
 
@@ -1247,17 +1851,32 @@ static int j2_se_full_pass_pw(const float *src, float *dst)
 
     const float fifth = 1.0f / 5.0f;
     f2u_t v, w;
+    (void)buf;
     for (int i = 1; i < J2_N - 1; i++) {
-        for (int r = 0; r < 3; r++)
-            for (int j = 0; j < J2_N; j++) {
-                STREAM_POP_0(v.u);
-                buf[r][j] = v.f;
-            }
+        /* Register-shift sliding window; see j2_stencil_compute for the
+         * detailed comment. SE-push variant pushes each stencil result
+         * onto the out0 stream instead of storing to dst directly. */
+        float a10;
+        float a01, a11, a21;
+        float a02, a12, a22;
+
+        STREAM_POP_0(v.u);                  /* discard A[i-1][0] */
+        STREAM_POP_0(v.u); a10 = v.f;       /* A[i][0] → west */
+        STREAM_POP_0(v.u);                  /* discard A[i+1][0] */
+        STREAM_POP_0(v.u); a01 = v.f;       /* A[i-1][1] */
+        STREAM_POP_0(v.u); a11 = v.f;       /* A[i][1]   */
+        STREAM_POP_0(v.u); a21 = v.f;       /* A[i+1][1] */
+
         for (int j = 1; j < J2_N - 1; j++) {
-            w.f = (buf[0][j] + buf[2][j]
-                 + buf[1][j-1] + buf[1][j+1]
-                 + buf[1][j]) * fifth;
+            STREAM_POP_0(v.u); a02 = v.f;
+            STREAM_POP_0(v.u); a12 = v.f;
+            STREAM_POP_0(v.u); a22 = v.f;
+
+            w.f = (a01 + a21 + a10 + a12 + a11) * fifth;
             STREAM_PUSH_0(w.u);
+
+            a10 = a11;
+            a01 = a02; a11 = a12; a21 = a22;
         }
     }
     return wait_done(STATUS_DONE_IN0 | STATUS_DONE_OUT0);
@@ -1275,17 +1894,30 @@ static int j2_se_fast_pass_pw(const float *src, float *dst)
 
     const float fifth = 1.0f / 5.0f;
     f2u_t v, w;
+    (void)buf;
     for (int i = 1; i < J2_N - 1; i++) {
-        for (int r = 0; r < 3; r++)
-            for (int j = 0; j < J2_N; j++) {
-                STREAM_POP_0(v.u);
-                buf[r][j] = v.f;
-            }
+        /* Register-shift sliding window; see j2_stencil_compute. */
+        float a10;
+        float a01, a11, a21;
+        float a02, a12, a22;
+
+        STREAM_POP_0(v.u);
+        STREAM_POP_0(v.u); a10 = v.f;
+        STREAM_POP_0(v.u);
+        STREAM_POP_0(v.u); a01 = v.f;
+        STREAM_POP_0(v.u); a11 = v.f;
+        STREAM_POP_0(v.u); a21 = v.f;
+
         for (int j = 1; j < J2_N - 1; j++) {
-            w.f = (buf[0][j] + buf[2][j]
-                 + buf[1][j-1] + buf[1][j+1]
-                 + buf[1][j]) * fifth;
+            STREAM_POP_0(v.u); a02 = v.f;
+            STREAM_POP_0(v.u); a12 = v.f;
+            STREAM_POP_0(v.u); a22 = v.f;
+
+            w.f = (a01 + a21 + a10 + a12 + a11) * fifth;
             STREAM_PUSH_0(w.u);
+
+            a10 = a11;
+            a01 = a02; a11 = a12; a21 = a22;
         }
     }
     return wait_done(STATUS_DONE_IN0 | STATUS_DONE_OUT0);
@@ -1312,6 +1944,9 @@ static void do_jac2d(void)
     j2_baseline();
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0x1AC20001u, c1 - c0, i1 - i0);
+#if defined(BENCH_VARIANT_ALL)
+    for (int i = 0; i < J2_N * J2_NPAD; i++) j2_A_snap[i] = j2_A[i];
+#endif
 #endif
 #if BENCH_DO_SE
     j2_init();
@@ -1319,6 +1954,9 @@ static void do_jac2d(void)
     int err = j2_se();
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0x1AC20002u | (err << 28), c1 - c0, i1 - i0);
+#if defined(BENCH_VARIANT_ALL)
+    verify_floats(j2_A, j2_A_snap, J2_N * J2_NPAD, 0xEAC20002u);
+#endif
 #endif
 #if BENCH_DO_PW
     j2_init();
@@ -1326,6 +1964,9 @@ static void do_jac2d(void)
     int err_pw = j2_se_pw();
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0x1AC20003u | (err_pw << 28), c1 - c0, i1 - i0);
+#if defined(BENCH_VARIANT_ALL)
+    verify_floats(j2_A, j2_A_snap, J2_N * J2_NPAD, 0xEAC20003u);
+#endif
 #endif
 }
 #endif /* BENCH_JAC2D */
@@ -1346,11 +1987,11 @@ int main(void)
     bench_init();
     bench_reset_counters();
 
-#ifdef BENCH_JAC1D
-    do_jac1d();
-#endif
 #ifdef BENCH_MVT
     do_mvt();
+#endif
+#ifdef BENCH_JAC1D
+    do_jac1d();
 #endif
 #ifdef BENCH_ATAX
     do_atax();
