@@ -1,6 +1,18 @@
+# RI5CY — dissertation snapshot
+
+> **This is a dissertation snapshot** of the pre-handover
+> `pulp-platform/riscv` (now redirected to `openhwgroup/cv32e40p`).
+> It carries the SE-bench firmware for the master's dissertation
+> **Configurable Streaming Engine for RISC-V Systems** by Gonçalo Pereira (FEUP).
+> See [`README.thesis.md`](README.thesis.md) for the historical context
+> and the link back to the top-level repository.
+> The upstream documentation is preserved below.
+
+---
+
 [![Build Status](https://travis-ci.com/pulp-platform/riscv.svg?branch=master)](https://travis-ci.com/pulp-platform/riscv)
 
-# RI5CY: RISC-V Core
+## RI5CY: RISC-V Core
 
 RI5CY is a small 4-stage RISC-V core. It started its life as a
 fork of the OR10N CPU core that is based on the OpenRISC ISA.
