@@ -4,7 +4,7 @@
 > `pulp-platform/riscv` (now redirected to `openhwgroup/cv32e40p`).
 > It carries the SE-bench firmware for the master's dissertation
 > **Configurable Streaming Engine for RISC-V Systems** by Gonçalo Pereira (FEUP).
-> See [`README.thesis.md`](README.thesis.md) for the historical context
+> See [`README.dissertation.md`](README.dissertation.md) for details
 > and the link back to the top-level repository.
 > The upstream documentation is preserved below.
 
