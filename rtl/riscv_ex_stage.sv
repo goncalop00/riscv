@@ -212,18 +212,6 @@ module riscv_ex_stage
   assign stream_push_sid_o  = stream_sid_i;
   assign stream_push_data_o = alu_operand_a_i;
 
-  // // DIAGNOSTIC: print first 30 cycles when stream.pop is in EX
-  // int unsigned _diag_cnt;
-  // initial _diag_cnt = 0;
-  // always @(posedge clk) begin
-  //   if (stream_pop_active && _diag_cnt < 30) begin
-  //     _diag_cnt = _diag_cnt + 1;
-  //     $display("[EX_DIAG %0t] pop_active=1 pop_valid_i=%b stream_busy=%b ex_ready_o=%b wb_ready_i=%b sid=%03b",
-  //              $time, stream_pop_valid_i, stream_busy, ex_ready_o,
-  //              wb_ready_i, stream_sid_i);
-  //   end
-  // end
-
 
   // APU signals
   logic           apu_valid;

@@ -912,17 +912,6 @@ module riscv_core
     .wb_ready_i                 ( lsu_ready_wb                 )
   );
 
-    // // TEMPORARY DIAGNOSTIC: observe top-level stream handshake inside riscv_core
-    // int unsigned _rc_diag_cnt = 0;
-    // initial _rc_diag_cnt = 0;
-    // always @(posedge clk_i) begin
-    //   if ((stream_pop_req_o === 1'b1) && (_rc_diag_cnt < 64)) begin
-    //     _rc_diag_cnt = _rc_diag_cnt + 1;
-    //     $display("[RC_DIAG %0t] stream_pop_req_o=%b stream_pop_valid_i=%b sid=%03b", $time, stream_pop_req_o, stream_pop_valid_i, stream_pop_sid_o);
-    //   end
-    // end
-
-
 
   ////////////////////////////////////////////////////////////////////////////////////////
   //    _     ___    _    ____    ____ _____ ___  ____  _____   _   _ _   _ ___ _____   //
