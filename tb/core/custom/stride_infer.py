@@ -135,17 +135,17 @@ def recover_descriptor(T):
             b1 = nblocks
 
     if b0 * b1 == n:
-        # 2D fit. Apply contiguous-stride collapse (dim2 -> dim1) when exact.
-        if s1 == b0 * s0 and s0 != 0:
-            d.dim = 1
-            d.bound = [n, 0, 0]
-            d.stride = [s0, 0, 0]
-            d.replay_candidates = []
-        else:
-            d.dim = 2
-            d.bound = [b0, b1, 0]
-            d.stride = [s0, s1, 0]
-            d.replay_candidates = [1] if s1 == 0 else []
+        # 2D fit. NOTE: the min-dim collapse is NOT applied here — it already
+        # happened in pass 1. A fully contiguous walk never breaks its +s0 run,
+        # so b0 == n fires and dim=1 returns above. A dim2->dim1 collapse guard
+        # here (s1 == b0*s0) would be unreachable: b0 is the *maximal* +s0 run
+        # from T[0], so the run stopped because T[b0]-T[b0-1] != s0; with
+        # T[b0-1] = T[0]+(b0-1)*s0 that forces s1 != b0*s0. (Such a guard was
+        # removed 2026-07-13 after being proven dead over 182k sequences.)
+        d.dim = 2
+        d.bound = [b0, b1, 0]
+        d.stride = [s0, s1, 0]
+        d.replay_candidates = [1] if s1 == 0 else []
         d.valid = True
         return d
 
