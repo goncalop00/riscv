@@ -336,6 +336,19 @@ SECTIONS
    PROVIDE(__stack_end = .);
   } >ram
 
+  /* STRIDE inference scratch (stride_infer.c): NOLOAD and outside
+     __bss_start/__bss_end, so crt0 does NOT zero it — its ~156 kB would
+     otherwise add ~39k boot-time stores on the core data port and overflow
+     the TB trace capture (S3 finding, 2026-07-12). The C port never reads
+     scratch before writing it, so skipping zero-init is safe (including
+     RTL X-semantics). Empty in non-STRIDE builds. */
+  .stride_scratch (NOLOAD) : ALIGN(4)
+  {
+   PROVIDE(__stride_scratch_start = .);
+   *(.stride_scratch)
+   PROVIDE(__stride_scratch_end = .);
+  } >ram
+
 
   /* Stabs debugging sections.  */
   .stab          0 : { *(.stab) }

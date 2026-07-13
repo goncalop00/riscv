@@ -128,6 +128,119 @@
 static inline void     se_wr(uint32_t addr, uint32_t val) { *(volatile uint32_t *)addr = val; }
 static inline uint32_t se_rd(uint32_t addr)               { return *(volatile uint32_t *)addr; }
 
+/* ── STRIDE trace markers (Phase 1) ───────────────────────────────────────
+ * Address-encoded kernel-window markers for the STRIDE inference tool. Gated
+ * so the canonical performance binaries are unaffected. Written on the core
+ * data master, so they appear in the BL AXI trace as ordinary stores. */
+#ifdef STRIDE_TRACE_MARKERS
+static inline void stride_mark(uint32_t addr) { *(volatile uint32_t *)addr = 0u; }
+#define STRIDE_MARK_KERNEL_START()  stride_mark(0x1C07F000u)
+#define STRIDE_MARK_PASS_BOUNDARY() stride_mark(0x1C07F004u)
+#define STRIDE_MARK_KERNEL_END()    stride_mark(0x1C07F008u)
+#else
+#define STRIDE_MARK_KERNEL_START()
+#define STRIDE_MARK_PASS_BOUNDARY()
+#define STRIDE_MARK_KERNEL_END()
+#endif
+
+/* ── STRIDE closed-loop: program descriptors from the inferred L2 table ────
+ * The table at 0x1C07_D000 is emitted by stride_infer.py and loaded into L2
+ * by the testbench ($readmemh). Layout matches 07_l2_table_format.md; the
+ * field order matches the SE MMIO registers so programming a stream is a
+ * flat 12-word copy. Enabled by -DSTRIDE_CLOSED_LOOP; when off, the *_pw_dual
+ * functions program their hand-written descriptors exactly as before. */
+#define STRIDE_TABLE_ADDR 0x1C07D000u
+#define STRIDE_MAGIC      0x44525453u   /* "STRD" little-endian */
+
+typedef struct {
+    uint32_t base_addr, element_size, dim;
+    uint32_t bound[3], stride[3];
+    uint32_t k_rows, k_cols, reuse_dim;
+} stride_desc_t;                        /* 48 bytes */
+
+typedef struct {
+    uint32_t      valid_mask;           /* bit0=in0, bit1=in1, bit2=out0 */
+    stride_desc_t in0, in1, out0;
+} stride_pass_t;                        /* 148 bytes */
+
+typedef struct {
+    uint32_t      magic, version, kernel_id, num_passes;
+    stride_pass_t passes[2];
+} stride_table_t;
+
+/* Counts passes actually programmed from the L2 table (valid magic). Lets
+ * the closed-loop verify distinguish "table used" from "hand-coded fallback"
+ * — a bit-exact pass with hits==0 would be a false positive. */
+static volatile uint32_t stride_table_hits = 0;
+
+/* ── STRIDE in-system inference (step 6 / S3) ──────────────────────────────
+ * One-run self-configuring demo: the TB captures the BL kernel window as a
+ * packed trace in L2 (dumped at the kernel-END marker), stride_insys_infer()
+ * (stride_infer.c) runs the six-stage pipeline ON THIS CORE and writes the
+ * descriptor table to 0x1C07D000, and the existing stride_program_pass()
+ * runtime fallback picks it up. Addresses are consistent by construction —
+ * the trace is of the very binary that runs the SE. Inference runs once,
+ * explicitly AFTER each kernel's baseline (never lazily inside a Dual bench
+ * window, which would pollute its cycle count). */
+#ifdef STRIDE_INSYS
+#include "stride_infer.h"
+#if (defined(BENCH_GEMM) + defined(BENCH_2MM) + defined(BENCH_ATAX) + \
+     defined(BENCH_MVT) + defined(BENCH_JAC1D) + defined(BENCH_JAC2D)) != 1
+#error "STRIDE_INSYS requires a single KERNEL (gemm|2mm|atax|mvt)"
+#endif
+#if defined(BENCH_GEMM)
+#define STRIDE_KERNEL_ID 0u
+#elif defined(BENCH_2MM)
+#define STRIDE_KERNEL_ID 1u
+#elif defined(BENCH_ATAX)
+#define STRIDE_KERNEL_ID 2u
+#elif defined(BENCH_MVT)
+#define STRIDE_KERNEL_ID 3u
+#else
+#error "STRIDE_INSYS supports only gemm|2mm|atax|mvt"
+#endif
+static volatile uint32_t stride_infer_status = 0xFFFFFFFFu;  /* not yet run */
+static volatile uint32_t stride_infer_cycles = 0;
+static void stride_insys_once(void)
+{
+    uint32_t c0;
+    if (stride_infer_status != 0xFFFFFFFFu) return;
+    c0 = bench_cycle();
+    stride_infer_status = stride_insys_infer(STRIDE_KERNEL_ID);
+    stride_infer_cycles = bench_cycle() - c0;
+}
+#endif /* STRIDE_INSYS */
+
+static void stride_program_stream(uint32_t mmio_base, const stride_desc_t *d)
+{
+    volatile uint32_t *r = (volatile uint32_t *)mmio_base;
+    r[0]  = d->base_addr;  r[1]  = d->element_size;  r[2]  = d->dim;
+    r[3]  = d->bound[0];   r[4]  = d->bound[1];      r[5]  = d->bound[2];
+    r[6]  = d->stride[0];  r[7]  = d->stride[1];     r[8]  = d->stride[2];
+    r[9]  = d->k_rows;     r[10] = d->k_cols;        r[11] = d->reuse_dim;
+}
+
+/* Program one pass from the table and start the engine. Returns the pass's
+ * valid_mask (0 on a bad table — magic/version mismatch). */
+static uint32_t stride_program_pass(int pass_idx)
+{
+    const stride_table_t *tbl = (const stride_table_t *)STRIDE_TABLE_ADDR;
+#ifdef STRIDE_INSYS
+    stride_insys_once();   /* idempotent safety; the real call sites are the
+                            * post-baseline hooks, outside any bench window */
+#endif
+    if (tbl->magic != STRIDE_MAGIC || tbl->version != 1u) return 0;
+    const stride_pass_t *p = &tbl->passes[pass_idx];
+    uint32_t cfg = CTRL_START;
+    if (p->valid_mask & 0x1) { stride_program_stream(SE_IN0_BASE_ADDR,  &p->in0);  cfg |= CTRL_CFG_IN0;  }
+    if (p->valid_mask & 0x2) { stride_program_stream(SE_IN1_BASE_ADDR,  &p->in1);  cfg |= CTRL_CFG_IN1;  }
+    if (p->valid_mask & 0x4) { stride_program_stream(SE_OUT0_BASE_ADDR, &p->out0); cfg |= CTRL_CFG_OUT0; }
+    se_wr(SE_CTRL, cfg & ~CTRL_START);   /* config phase */
+    se_wr(SE_CTRL, cfg);                 /* config + start */
+    stride_table_hits++;
+    return p->valid_mask;
+}
+
 /* ── stream.pop encodings (sid=0 / sid=1) ─────────────────────────────── */
 #define STREAM_POP_0(rd) do { \
     register uint32_t _se_r asm("a0"); \
@@ -455,6 +568,7 @@ static void mvt_baseline(void)
      * roundings). Without the barrier the BL fuses to fmadd (one
      * rounding), producing 1-ULP-different bits per inner iteration.
      * Pass 2 (x2) is column-major on A so GCC does not contract there. */
+    STRIDE_MARK_KERNEL_START();
     for (int i = 0; i < MVT_N; i++) {
         float sum = 0.0f;
         for (int j = 0; j < MVT_N; j++) {
@@ -464,6 +578,7 @@ static void mvt_baseline(void)
         }
         mvt_x1[i] += sum;
     }
+    STRIDE_MARK_PASS_BOUNDARY();
     for (int i = 0; i < MVT_N; i++) {
         float sum = 0.0f;
         for (int j = 0; j < MVT_N; j++) {
@@ -473,6 +588,7 @@ static void mvt_baseline(void)
         }
         mvt_x2[i] += sum;
     }
+    STRIDE_MARK_KERNEL_END();
 }
 
 /* Pass 1: in0=A row-major, in1=y1 reused per row. */
@@ -534,6 +650,15 @@ static int mvt_se(void)
  * iteration i only touches x[i] (push for i-1 doesn't affect read of x[i]).*/
 static int mvt_se_pass1_pw(void)
 {
+#ifdef STRIDE_CLOSED_LOOP
+    /* Use the inferred L2 table if present (valid magic); otherwise fall
+     * back to the hand-written descriptors below. This keeps ONE binary
+     * usable for both Phase-1 tracing (no table -> hand path -> the BL run
+     * still traces with this binary's array addresses) and Phase-2 verify
+     * (table present -> inferred descriptors), so the addresses agree. */
+    if (!stride_program_pass(0))
+#endif
+    {
     cfg_in0((uint32_t)mvt_A, 2,
             MVT_N, MVT_N, 0,        4, MVT_N * 4, 0,    1, 1, MAX_DIM);
     cfg_in1((uint32_t)mvt_y1, 2,
@@ -542,6 +667,7 @@ static int mvt_se_pass1_pw(void)
              MVT_N, 0, 0,            4, 0, 0,            1, 1, MAX_DIM);
     se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0);
     se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0 | CTRL_START);
+    }
 
     f2u_t a, y, x;
     for (int i = 0; i < MVT_N; i++) {
@@ -559,6 +685,10 @@ static int mvt_se_pass1_pw(void)
 
 static int mvt_se_pass2_pw(void)
 {
+#ifdef STRIDE_CLOSED_LOOP
+    if (!stride_program_pass(1))   /* table absent/invalid -> hand-coded */
+#endif
+    {
     cfg_in0((uint32_t)mvt_A, 2,
             MVT_N, MVT_N, 0,        MVT_N * 4, 4, 0,    1, 1, MAX_DIM);
     cfg_in1((uint32_t)mvt_y2, 2,
@@ -567,6 +697,7 @@ static int mvt_se_pass2_pw(void)
              MVT_N, 0, 0,            4, 0, 0,            1, 1, MAX_DIM);
     se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0);
     se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0 | CTRL_START);
+    }
 
     f2u_t a, y, x;
     for (int i = 0; i < MVT_N; i++) {
@@ -664,6 +795,9 @@ static void do_mvt(void)
 #if defined(BENCH_VARIANT_ALL)
     for (int i = 0; i < MVT_N; i++) { mvt_x1_snap[i] = mvt_x1[i]; mvt_x2_snap[i] = mvt_x2[i]; }
 #endif
+#ifdef STRIDE_INSYS
+    stride_insys_once();   /* trace buffer complete at the baseline END marker */
+#endif
 #endif
 #if BENCH_DO_SE
     mvt_init();
@@ -755,12 +889,15 @@ static void atax_init(void)
 
 static void atax_baseline(void)
 {
+    STRIDE_MARK_KERNEL_START();
     for (int i = 0; i < ATAX_M; i++)
         for (int j = 0; j < ATAX_N; j++)
             atax_tmp[i] += ATAX_A_(i,j) * atax_x[j];
+    STRIDE_MARK_PASS_BOUNDARY();
     for (int j = 0; j < ATAX_N; j++)
         for (int i = 0; i < ATAX_M; i++)
             atax_y[j] += ATAX_A_(i,j) * atax_tmp[i];
+    STRIDE_MARK_KERNEL_END();
 }
 
 /* Pass 1: SE pulls A; x loaded regularly. */
@@ -886,6 +1023,15 @@ static int atax_se_pw(void)
  * --------------------------------------------------------------------------- */
 static int atax_se_pass1_pw_dual(void)
 {
+#ifdef STRIDE_CLOSED_LOOP
+    /* Use the inferred L2 table if present (valid magic); otherwise fall
+     * back to the hand-written descriptors below. This keeps ONE binary
+     * usable for both Phase-1 tracing (no table -> hand path -> the BL run
+     * still traces with this binary's array addresses) and Phase-2 verify
+     * (table present -> inferred descriptors), so the addresses agree. */
+    if (!stride_program_pass(0))
+#endif
+    {
     cfg_in0((uint32_t)atax_A, 2,
             ATAX_N, ATAX_M, 0,    4, ATAX_N * 4, 0,    1, 1, MAX_DIM);
     /* in1 broadcasts atax_x: bound[1]=M with reuse_dim=1 captures the
@@ -897,6 +1043,7 @@ static int atax_se_pass1_pw_dual(void)
              ATAX_M, 0, 0,        4, 0, 0,             1, 1, MAX_DIM);
     se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0);
     se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0 | CTRL_START);
+    }
 
     f2u_t a, x, t;
     for (int i = 0; i < ATAX_M; i++) {
@@ -914,6 +1061,10 @@ static int atax_se_pass1_pw_dual(void)
 
 static int atax_se_pass2_pw_dual(void)
 {
+#ifdef STRIDE_CLOSED_LOOP
+    if (!stride_program_pass(1))   /* table absent/invalid -> hand-coded */
+#endif
+    {
     cfg_in0((uint32_t)atax_A, 2,
             ATAX_M, ATAX_N, 0,    ATAX_N * 4, 4, 0,    1, 1, MAX_DIM);
     cfg_in1((uint32_t)atax_tmp, 2,
@@ -922,6 +1073,7 @@ static int atax_se_pass2_pw_dual(void)
              ATAX_N, 0, 0,        4, 0, 0,             1, 1, MAX_DIM);
     se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0);
     se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0 | CTRL_START);
+    }
 
     f2u_t a, t, y;
     for (int j = 0; j < ATAX_N; j++) {
@@ -1012,6 +1164,9 @@ static void do_atax(void)
      * labels are bench XOR 0xD0000000; y verify labels are XOR 0xF0000000. */
     for (int i = 0; i < ATAX_M; i++) atax_tmp_snap[i] = atax_tmp[i];
     for (int i = 0; i < ATAX_N; i++) atax_y_snap[i]   = atax_y[i];
+#endif
+#ifdef STRIDE_INSYS
+    stride_insys_once();   /* trace buffer complete at the baseline END marker */
 #endif
 #endif
 #if BENCH_DO_SE
@@ -1111,6 +1266,7 @@ static void gemm_init(void)
 
 static void gemm_baseline(void)
 {
+    STRIDE_MARK_KERNEL_START();
     for (int i = 0; i < GE_NI; i++)
         for (int j = 0; j < GE_NJ; j++) {
             float acc = 0.0f;
@@ -1118,6 +1274,7 @@ static void gemm_baseline(void)
                 acc += GE_A_(i,k) * GE_B_(k,j);
             GE_C_(i,j) = GE_ALPHA * acc;
         }
+    STRIDE_MARK_KERNEL_END();
 }
 
 /* SE pulls A as 3D stream (k inner, j middle, i outer with row-reuse via
@@ -1200,6 +1357,16 @@ static int gemm_se_pw(void)
  * --------------------------------------------------------------------------- */
 static int gemm_se_pw_dual(void)
 {
+#ifdef STRIDE_CLOSED_LOOP
+    /* Program in0/in1/out0 from the STRIDE-inferred L2 table if present
+     * (valid magic); otherwise fall through to the hand-written descriptors.
+     * The compute loop is unchanged, so this tests that the inferred
+     * (possibly min-dim-collapsed) descriptors drive the identical kernel,
+     * while one binary stays usable for both the Phase-1 trace (no table)
+     * and the Phase-2 verify (table present). */
+    if (!stride_program_pass(0))
+#endif
+    {
     /* in0(A full): 3D (k inner, j middle, i outer) with j-axis reuse.
      * Same descriptor as gemm_se_pw, known good. */
     cfg_in0((uint32_t)ge_A, 3,
@@ -1236,6 +1403,7 @@ static int gemm_se_pw_dual(void)
              1, 1, MAX_DIM);
     se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0);
     se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0 | CTRL_START);
+    }
 
     f2u_t a, b, c;
     for (int i = 0; i < GE_NI; i++) {
@@ -1274,6 +1442,9 @@ static void do_gemm(void)
     _gemm_sink = GE_C_(GE_NI - 1, GE_NJ - 1);
 #if defined(BENCH_VARIANT_ALL)
     for (int i = 0; i < GE_NI * GE_NJ; i++) ge_C_snap[i] = ge_C[i];
+#endif
+#ifdef STRIDE_INSYS
+    stride_insys_once();   /* trace buffer complete at the baseline END marker */
 #endif
 #endif
 
@@ -1378,6 +1549,7 @@ static void mm_init(void)
 
 static void mm_baseline(void)
 {
+    STRIDE_MARK_KERNEL_START();
     for (int i = 0; i < MM_NI; i++)
         for (int j = 0; j < MM_NJ; j++) {
             float acc = 0.0f;
@@ -1385,6 +1557,7 @@ static void mm_baseline(void)
                 acc += MM_A_(i,k) * MM_B_(k,j);
             MM_T_(i,j) = MM_ALPHA * acc;
         }
+    STRIDE_MARK_PASS_BOUNDARY();
     for (int i = 0; i < MM_NI; i++)
         for (int l = 0; l < MM_NL; l++) {
             float acc = 0.0f;
@@ -1392,6 +1565,7 @@ static void mm_baseline(void)
                 acc += MM_T_(i,j) * MM_C_(j,l);
             MM_D_(i,l) = acc;
         }
+    STRIDE_MARK_KERNEL_END();
 }
 
 static int mm_se_pass1(void)
@@ -1524,6 +1698,15 @@ static int mm_se_pw(void)
  * --------------------------------------------------------------------------- */
 static int mm_se_pass1_pw_dual(void)
 {
+#ifdef STRIDE_CLOSED_LOOP
+    /* Use the inferred L2 table if present (valid magic); otherwise fall
+     * back to the hand-written descriptors below. This keeps ONE binary
+     * usable for both Phase-1 tracing (no table -> hand path -> the BL run
+     * still traces with this binary's array addresses) and Phase-2 verify
+     * (table present -> inferred descriptors), so the addresses agree. */
+    if (!stride_program_pass(0))
+#endif
+    {
     cfg_in0((uint32_t)mm_A, 3,
             MM_NK, MM_NJ, MM_NI,        4, 0, MM_NK * 4,
             1, 1, 1);
@@ -1542,6 +1725,7 @@ static int mm_se_pass1_pw_dual(void)
              1, 1, MAX_DIM);
     se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0);
     se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0 | CTRL_START);
+    }
 
     f2u_t a, b, t;
     for (int i = 0; i < MM_NI; i++)
@@ -1560,6 +1744,10 @@ static int mm_se_pass1_pw_dual(void)
 
 static int mm_se_pass2_pw_dual(void)
 {
+#ifdef STRIDE_CLOSED_LOOP
+    if (!stride_program_pass(1))   /* table absent/invalid -> hand-coded */
+#endif
+    {
     cfg_in0((uint32_t)mm_tmp, 3,
             MM_NJ, MM_NL, MM_NI,        4, 0, MM_NJ * 4,
             1, 1, 1);
@@ -1578,6 +1766,7 @@ static int mm_se_pass2_pw_dual(void)
              1, 1, MAX_DIM);
     se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0);
     se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_CFG_OUT0 | CTRL_START);
+    }
 
     f2u_t t, c, d;
     for (int i = 0; i < MM_NI; i++)
@@ -1621,6 +1810,9 @@ static void do_2mm(void)
     _mm_sink = MM_D_(MM_NI - 1, MM_NL - 1);
 #if defined(BENCH_VARIANT_ALL)
     for (int i = 0; i < MM_NI * MM_NL; i++) mm_D_snap[i] = mm_D[i];
+#endif
+#ifdef STRIDE_INSYS
+    stride_insys_once();   /* trace buffer complete at the baseline END marker */
 #endif
 #endif
 #if BENCH_DO_SE
@@ -1987,6 +2179,15 @@ int main(void)
     bench_init();
     bench_reset_counters();
 
+#ifdef STRIDE_INSYS
+    /* Defined-invalid trace-buffer header until the TB capture dumps it at
+     * the kernel-END marker. Without this, running an INSYS binary without
+     * the +STRIDE_INSYS plusarg would read X from uninitialised L2 and trip
+     * RISCY's branch-X guard (cf. the invalid.hex lesson, 2026-07-12). With
+     * it, the magic reads 0 -> STRIDE_ERR_TRACE -> hand fallback. */
+    *(volatile uint32_t *)STRIDE_TRACE_BUF_ADDR = 0u;
+#endif
+
 #ifdef BENCH_MVT
     do_mvt();
 #endif
@@ -2004,6 +2205,19 @@ int main(void)
 #endif
 #ifdef BENCH_JAC2D
     do_jac2d();
+#endif
+
+#ifdef STRIDE_CLOSED_LOOP
+    /* STRIDE closed-loop signal: how many passes were programmed from the L2
+     * table. 0 = no valid table (Phase-1 trace / hand fallback); >0 = the
+     * inferred descriptors actually drove the engine (Phase-2 verify). */
+    bench_record(0x57A1DE00u, stride_table_hits, 0);
+#endif
+#ifdef STRIDE_INSYS
+    /* On-core inference cost + status: cyc = inference cycles (measured on
+     * this core, outside every kernel bench window), ins = STRIDE_* status
+     * (0 = OK; 0xFFFFFFFF = never ran). */
+    bench_record(0x57A1DE01u, stride_infer_cycles, stride_infer_status);
 #endif
 
     bench_finalize();

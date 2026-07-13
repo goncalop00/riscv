@@ -80,6 +80,40 @@ SRCS    = custom/crt0.S       \
           custom/syscalls.c    \
           custom/$(APP).c
 
+# STRIDE hooks (all default off — canonical binaries unaffected):
+#   STRIDE_MARKERS=1  → emit kernel-window markers in the baseline (Phase 1
+#                       trace generation, sim set S0)
+#   STRIDE_LOOP=1     → *_pw_dual passes program descriptors from the L2 table
+#                       instead of the hand-written cfg_* calls (closed loop, S1)
+#   STRIDE_TABLE=<hex>→ path to the inferred table, forwarded to the TB as
+#                       +STRIDE_TABLE (sim_fast). Required with STRIDE_LOOP=1.
+ifeq ($(STRIDE_MARKERS),1)
+  CFLAGS += -DSTRIDE_TRACE_MARKERS
+endif
+ifeq ($(STRIDE_LOOP),1)
+  CFLAGS += -DSTRIDE_CLOSED_LOOP
+endif
+ifdef STRIDE_TABLE
+  STRIDE_PLUSARG = +STRIDE_TABLE=$(abspath $(STRIDE_TABLE))
+endif
+#   STRIDE_INSYS=1    → one-run self-configuring demo (step 6 / S3): implies
+#                       markers + closed loop, links the on-core C inference
+#                       (custom/stride_infer.c) and passes +STRIDE_INSYS so
+#                       the TB captures the packed trace into L2. Single
+#                       KERNEL only; MINI only (TB buffer cap 45000 ops).
+ifeq ($(STRIDE_INSYS),1)
+  CFLAGS += -DSTRIDE_TRACE_MARKERS -DSTRIDE_CLOSED_LOOP -DSTRIDE_INSYS
+  SRCS   += custom/stride_infer.c
+  INSYS_PLUSARG = +STRIDE_INSYS
+endif
+# TRACE_TAG decouples the AXI-logger's port/filename (+VARIANT plusarg) from
+# the firmware variant, so a VARIANT=all binary can be traced logging only the
+# core (BL) port. Used in the STRIDE two-phase flow: TRACE_TAG=bl during
+# Phase-1 tracing of the closed-loop binary.
+ifdef TRACE_TAG
+  TRACE_TAG_ARG = +VARIANT=$(TRACE_TAG)
+endif
+
 LDSCRIPT = custom/link.ld
 
 ELF     = custom/$(APP).elf
@@ -127,7 +161,7 @@ sim_fast: $(HEX)
 	     +UVM_NO_RELNOTES -stats -t ps \
 	     -sv_lib $(SVLIB) \
 	     +stimuli=$(abspath $(SIM_DIR))/vectors/stim.txt \
-	     +KERNEL=$(KERNEL) +DATASET=$(DATASET) \
+	     +KERNEL=$(KERNEL) +DATASET=$(DATASET) $(STRIDE_PLUSARG) $(TRACE_TAG_ARG) $(INSYS_PLUSARG) \
 	     -gLOAD_L2=PRELOAD \
 	     -do "set StdArithNoWarnings 1; set NumericStdNoWarnings 1" \
 	     -do "run -all" \
