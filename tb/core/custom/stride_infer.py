@@ -381,15 +381,35 @@ def s2_phase_a(pre, n_pre, m):
     return 0
 
 
-def s2_extract(ops, n_ops, lo, hi, want_st):
-    """Direction-filtered stream of a region, temporal order.
+def s2_split_dirs(ops, i0, i1, rd, wr):
+    """Direction-split a packed-op range ONCE into two address arrays, temporal
+    order preserved (optimisation A, 2026-07-13).
+
+    Every stage-2 scan used to walk the whole mixed window and test the
+    direction bit per op; each s2_verify did that twice (once per direction),
+    so the window was traversed 2x per verify. Splitting up-front means a scan
+    touches only its own direction's addresses — halving the trace traffic,
+    which on this platform is the cost driver (the buffer is in L2 at ~63 cyc
+    per access; see 06_c_port.md).
+
+    The split is stable, so a pass's ops occupy a CONTIGUOUS index range in
+    each output array — which is why per-pass slices below are index ranges,
+    not separate arrays. C: fills two static scratch arrays + counts."""
+    for i in range(i0, i1):
+        w = ops[i]
+        if w & OP_ST:
+            wr.append(w & OP_ADDR)
+        else:
+            rd.append(w & OP_ADDR)
+
+
+def s2_extract(arr, i0, i1, lo, hi):
+    """Address-range slice of ONE direction's stream over arr[i0..i1),
+    temporal order. Direction filtering already happened in s2_split_dirs.
     C: fills a static scratch array + count; Python returns a fresh list."""
     T = []
-    for i in range(n_ops):
-        w = ops[i]
-        if (w & OP_ST) != want_st:
-            continue
-        a = w & OP_ADDR
+    for i in range(i0, i1):
+        a = arr[i]
         if lo <= a < hi:
             T.append(a)
     return T
@@ -401,7 +421,22 @@ def s2_fit_check(T, lo, hi):
     len(T) — every trace transaction is one AGU iteration; (2) every
     predicted address must be an actual address (over-prediction); (3)
     every actual address must be predicted (residual). Bitmaps span the
-    region (C: two static scratch bitmaps + memset)."""
+    region (C: two static scratch bitmaps + memset).
+
+    The guard is deliberately SET-based, not sequence-based — this is
+    load-bearing, not an oversight (optimisation E tried sequence equality
+    here and had to be reverted, 2026-07-14; see the note below). Stage 2
+    verifies over the WHOLE window, both passes concatenated, and asks only
+    *"do these transactions belong to one affine array?"* — a footprint
+    question. A single array re-read in a later pass in a DIFFERENT order
+    (atax/mvt `A`: row-major in pass 1, column-major in pass 2) yields a
+    region stream that is set-equal to one array's footprint but NOT
+    sequence-equal to any one descriptor's walk. Set-equality correctly
+    accepts it as one region; the correct per-pass descriptors are then
+    recovered separately at stages 3-6 on each pass's slice. Sequence
+    equality is the right check at STAGE 6 (per pass, per slot, one
+    traversal, FIFO-order-sensitive — `06_reconstruction_check.md`), and the
+    wrong check here."""
     d = recover_descriptor(T)
     if not d.valid:
         return False
@@ -452,7 +487,7 @@ class S2Verdict:
         self.fit_hi = [0, 0]
 
 
-def s2_verify(ops, n_ops, lo, hi, v):
+def s2_verify(rd, n_rd, wr, n_wr, lo, hi, v):
     v.ok = True
     v.cut = -1
     v.n_tot = 0
@@ -461,7 +496,10 @@ def s2_verify(ops, n_ops, lo, hi, v):
     flo = [0, 0]
     fhi = [0, 0]
     for want in (0, 1):
-        T = s2_extract(ops, n_ops, lo, hi, want)
+        if want:
+            T = s2_extract(wr, 0, n_wr, lo, hi)
+        else:
+            T = s2_extract(rd, 0, n_rd, lo, hi)
         v.n_tot += len(T)
         if len(T) < MIN_FIT:
             continue                       # scaffolding (e.g. the sink read)
@@ -504,13 +542,13 @@ def s2_cand_insert(cand, c):
         cand.pop()
 
 
-def s2_repair(ops, n_ops, lo, hi, m, ridx, depth, out_lo, out_hi):
+def s2_repair(rd, n_rd, wr, n_wr, lo, hi, m, ridx, depth, out_lo, out_hi):
     """Repairs one region into verified sub-regions, appended to
     out_lo/out_hi. Returns the part count, or -1 (abort). Recursion is
     bounded by MAX_SPLIT_DEPTH; per-call scratch maps to static per-depth
     frames in C."""
     v = S2Verdict()
-    s2_verify(ops, n_ops, lo, hi, v)
+    s2_verify(rd, n_rd, wr, n_wr, lo, hi, v)
     if v.ok:
         out_lo.append(lo)                  # C: out[cnt++]
         out_hi.append(hi)
@@ -520,9 +558,11 @@ def s2_repair(ops, n_ops, lo, hi, m, ridx, depth, out_lo, out_hi):
     if v.cut >= 0:
         c = v.cut
         t_lo, t_hi = [], []                # C: static per-depth frame
-        r1 = s2_repair(ops, n_ops, lo, c, m, ridx, depth + 1, t_lo, t_hi)
+        r1 = s2_repair(rd, n_rd, wr, n_wr, lo, c, m, ridx, depth + 1,
+                       t_lo, t_hi)
         if r1 >= 0:
-            r2 = s2_repair(ops, n_ops, c, hi, m, ridx, depth + 1, t_lo, t_hi)
+            r2 = s2_repair(rd, n_rd, wr, n_wr, c, hi, m, ridx, depth + 1,
+                           t_lo, t_hi)
             if r2 >= 0:
                 for k in range(r1 + r2):
                     out_lo.append(t_lo[k])
@@ -551,16 +591,21 @@ def s2_repair(ops, n_ops, lo, hi, m, ridx, depth, out_lo, out_hi):
     for s in range(m.n_stitch):
         if m.stitch_reg[s] == ridx and lo < m.stitch_addr[s] < hi:
             s2_cand_insert(cand, m.stitch_addr[s])
-    prev = [-1, -1]                        # per-direction last address
-    for i in range(n_ops):
-        w = ops[i]
-        a = w & OP_ADDR
-        if a < lo or a >= hi:
-            continue
-        d = w & OP_ST
-        if prev[d] >= 0 and lo < a < hi and a < prev[d]:
-            s2_cand_insert(cand, a)
-        prev[d] = a
+    # Each direction is now its own array (optimisation A), so the per-direction
+    # `prev` tracking is one scalar per scan instead of an indexed pair. The
+    # detected backward-jump set is identical: the split is stable, so each
+    # array preserves that direction's temporal order. Insertion order into
+    # `cand` differs, which is immaterial — s2_cand_insert keeps it
+    # descending-unique.
+    for arr, n in ((rd, n_rd), (wr, n_wr)):
+        prev = -1
+        for i in range(n):
+            a = arr[i]
+            if a < lo or a >= hi:
+                continue
+            if prev >= 0 and a > lo and a < prev:
+                s2_cand_insert(cand, a)
+            prev = a
     for phase in (0, 1):
         seq = fpc if phase == 0 else cand
         for c in seq:
@@ -569,11 +614,12 @@ def s2_repair(ops, n_ops, lo, hi, m, ridx, depth, out_lo, out_hi):
             if not (lo < c < hi):
                 continue
             lv = S2Verdict()
-            s2_verify(ops, n_ops, lo, c, lv)
+            s2_verify(rd, n_rd, wr, n_wr, lo, c, lv)
             if lv.n_tot == 0 or not lv.ok:
                 continue
             t_lo, t_hi = [], []            # C: static per-depth frame
-            r = s2_repair(ops, n_ops, c, hi, m, ridx, depth + 1, t_lo, t_hi)
+            r = s2_repair(rd, n_rd, wr, n_wr, c, hi, m, ridx, depth + 1,
+                          t_lo, t_hi)
             if r >= 0:
                 out_lo.append(lo)
                 out_hi.append(c)
@@ -584,7 +630,7 @@ def s2_repair(ops, n_ops, lo, hi, m, ridx, depth, out_lo, out_hi):
     return -1
 
 
-def s2_merge(ops, n_ops, p_lo, p_hi, n_parts):
+def s2_merge(rd, n_rd, wr, n_wr, p_lo, p_hi, n_parts):
     """Canonicalise: re-merge adjacent parts whose COMBINED traffic
     verifies as one region. Repair may over-split a replayed array at one
     of its own wrap targets (a prefix of rows also fits); the merged whole
@@ -598,7 +644,7 @@ def s2_merge(ops, n_ops, p_lo, p_hi, n_parts):
         i = 0
         while i < n_parts - 1:
             v = S2Verdict()
-            s2_verify(ops, n_ops, p_lo[i], p_hi[i + 1], v)
+            s2_verify(rd, n_rd, wr, n_wr, p_lo[i], p_hi[i + 1], v)
             if v.ok:
                 p_hi[i] = p_hi[i + 1]
                 for k in range(i + 1, n_parts - 1):
@@ -622,6 +668,11 @@ def separate_streams(pre_sts, window_ops):
     ops = [((a & OP_ADDR) | (OP_ST if s else 0)) for s, a in window_ops]
     n_ops = len(ops)
 
+    # optimisation A: direction-split once, up front (see s2_split_dirs)
+    rd, wr = [], []
+    s2_split_dirs(ops, 0, n_ops, rd, wr)
+    n_rd, n_wr = len(rd), len(wr)
+
     m = S2Map()
     if s2_phase_a(pre, len(pre), m) < 0:
         return None, {"map": [], "repairs": [],
@@ -631,20 +682,23 @@ def separate_streams(pre_sts, window_ops):
     final = []
     for r in range(m.n):
         touched = False
-        for w in ops:
-            if m.lo[r] <= (w & OP_ADDR) < m.hi[r]:
-                touched = True
+        for arr, n in ((rd, n_rd), (wr, n_wr)):
+            for i in range(n):
+                if m.lo[r] <= arr[i] < m.hi[r]:
+                    touched = True
+                    break
+            if touched:
                 break
         if not touched:
             continue                       # init-only map entry, unused
         p_lo, p_hi = [], []
-        n_parts = s2_repair(ops, n_ops, m.lo[r], m.hi[r], m, r, 0,
+        n_parts = s2_repair(rd, n_rd, wr, n_wr, m.lo[r], m.hi[r], m, r, 0,
                             p_lo, p_hi)
         if n_parts < 0:
             diag["abort"] = (m.lo[r], m.hi[r])
             return None, diag
         if n_parts > 1:
-            n_parts = s2_merge(ops, n_ops, p_lo, p_hi, n_parts)
+            n_parts = s2_merge(rd, n_rd, wr, n_wr, p_lo, p_hi, n_parts)
             diag["repairs"].append(
                 ((m.lo[r], m.hi[r]),
                  [(p_lo[k], p_hi[k]) for k in range(n_parts)]))
@@ -821,11 +875,21 @@ def run_pipeline(ops, n_ops):
         diag["stage"] = "s1"
         return None, diag
 
-    # stage 2: map from pre-window; verify/repair on the full window
+    # stage 2: map from pre-window; verify/repair on the full window.
+    # Optimisation A: the window is direction-split ONCE here. The split is
+    # stable, so each pass occupies a contiguous index range in rd/wr —
+    # recorded below and reused by stages 3-6, so no pass is ever re-split.
     pre_al = [a for a in pre if a % WORD == 0]     # host sugar (C: loop)
-    window = []
+    rd, wr = [], []
+    rd_beg, rd_end, wr_beg, wr_end = [], [], [], []
     for p in passes:
-        window.extend(p)
+        rd_beg.append(len(rd))
+        wr_beg.append(len(wr))
+        s2_split_dirs(p, 0, len(p), rd, wr)
+        rd_end.append(len(rd))
+        wr_end.append(len(wr))
+    n_rd, n_wr = len(rd), len(wr)
+
     m = S2Map()
     if s2_phase_a(pre_al, len(pre_al), m) < 0:
         diag["stage"] = "s2-phase-a"
@@ -833,32 +897,38 @@ def run_pipeline(ops, n_ops):
     final = []
     for r in range(m.n):
         touched = False
-        for w in window:
-            if m.lo[r] <= (w & OP_ADDR) < m.hi[r]:
-                touched = True
+        for arr, n in ((rd, n_rd), (wr, n_wr)):
+            for i in range(n):
+                if m.lo[r] <= arr[i] < m.hi[r]:
+                    touched = True
+                    break
+            if touched:
                 break
         if not touched:
             continue
         p_lo, p_hi = [], []
-        n_parts = s2_repair(window, len(window), m.lo[r], m.hi[r], m, r, 0,
+        n_parts = s2_repair(rd, n_rd, wr, n_wr, m.lo[r], m.hi[r], m, r, 0,
                             p_lo, p_hi)
         if n_parts < 0:
             diag["stage"] = "s2-repair"
             diag["detail"] = (m.lo[r], m.hi[r])
             return None, diag
         if n_parts > 1:
-            n_parts = s2_merge(window, len(window), p_lo, p_hi, n_parts)
+            n_parts = s2_merge(rd, n_rd, wr, n_wr, p_lo, p_hi, n_parts)
         for k in range(n_parts):
             final.append((p_lo[k], p_hi[k]))
 
-    # stages 3-6 per pass
+    # stages 3-6 per pass (over this pass's slice of the direction arrays)
     result = {"passes": []}
-    for pidx, pops in enumerate(passes):
+    for pidx in range(len(passes)):
         read_cands = []
         write_cands = []
         for lo, hi in final:
             for want in (0, 1):
-                T = s2_extract(pops, len(pops), lo, hi, want)
+                if want:
+                    T = s2_extract(wr, wr_beg[pidx], wr_end[pidx], lo, hi)
+                else:
+                    T = s2_extract(rd, rd_beg[pidx], rd_end[pidx], lo, hi)
                 if len(T) < MIN_FIT:
                     continue               # scaffolding for this pass
                 d = recover_descriptor(T)

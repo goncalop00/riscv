@@ -50,15 +50,22 @@
  *    (measured 2026-07-12: window<=30501, pre<=4238, stream<=15000,
  *    region span<=1600 words, parts<=4, candidates<=8).               ── */
 #ifdef STRIDE_HOST
-#define SI_MAX_OPS      2000000
+#define SI_MAX_OPS      8000000
 #define SI_MAX_PRE      65536
 #define SI_MAX_STREAM   1048576
 #define SI_BM_WORDS     2097152
+#define SI_MAX_WRITES   1048576
 #else
 #define SI_MAX_OPS      STRIDE_TRACE_CAP
 #define SI_MAX_PRE      8192
 #define SI_MAX_STREAM   16384
 #define SI_BM_WORDS     32768
+/* Direction-split write staging (optimisation A). Writes are a small minority
+ * of every in-scope window (MINI: gemm 500, 2mm 672, atax/mvt 80), so staging
+ * them costs ~3 kB while the reads compact in place — no full-size duplicate
+ * of the window, which would not fit between the firmware and the trace buffer
+ * at 0x1C050000. Exceeding this aborts loudly (STRIDE_ERR_CAPACITY).        */
+#define SI_MAX_WRITES   8192
 #endif
 #define SI_MAX_PARTS    16
 #define SI_MAX_FINAL    64
@@ -150,6 +157,17 @@ static int32_t  si_n_passes;
 SI_SCRATCH static scand_t  si_rc[SI_MAX_RCAND], si_wc[SI_MAX_WCAND];
 static int32_t  si_n_rc, si_n_wc;
 static uint32_t si_err;                    /* sticky capacity-abort flag */
+
+/* ── Direction-split state (optimisation A) ─────────────────────────────────
+ * After s2_split_dirs the window buffer holds bare addresses: reads in
+ * ops[0..si_n_rd), writes in ops[si_n_rd..si_n_rd+si_n_wr), each in temporal
+ * order. The split is stable, so a pass occupies a contiguous index range in
+ * each block — recorded here, and reused by stages 3-6 so no pass is ever
+ * re-split.                                                              ── */
+SI_SCRATCH static uint32_t si_wr_tmp[SI_MAX_WRITES];   /* write staging */
+static int32_t  si_n_rd, si_n_wr;
+static int32_t  si_rd_beg[S1_MAX_PASSES], si_rd_end[S1_MAX_PASSES];
+static int32_t  si_wr_beg[S1_MAX_PASSES], si_wr_end[S1_MAX_PASSES];
 
 /* ═══════════════════════════════════════════════════════════════════════ *
  *  Stage 3 — descriptor recovery (recover_descriptor, _run_length)        *
@@ -447,17 +465,59 @@ static int32_t s2_phase_a(const uint32_t *pre, int32_t n_pre, s2map_t *m)
     return 0;
 }
 
-/* Direction-filtered stream of a region over ops[i0..i1), temporal order,
- * into the shared scratch si_T. Returns the count, or -1 on overflow.     */
-static int32_t s2_extract(const uint32_t *ops, int32_t i0, int32_t i1,
-                          uint32_t lo, uint32_t hi, uint32_t want_st)
+/* Direction-split the compacted window ONCE, in place (optimisation A).
+ *
+ * Every stage-2 scan used to walk the whole mixed window and test the
+ * direction bit per op, and each s2_verify did that twice (once per
+ * direction) — so the window was traversed 2x per verify. On this platform
+ * the window lives in L2 (~63 cyc/access) and that traffic is the cost
+ * driver, so halving it halves the scan cost.
+ *
+ * Reads compact to the front of ops[] (never writing ahead of the read
+ * cursor, since n_rd <= i throughout); writes stage through si_wr_tmp and are
+ * appended after them, so the result fits the original buffer exactly
+ * (n_rd + n_wr == n_win) with no full-size duplicate. Both blocks keep
+ * temporal order, so each pass stays a contiguous index range in each.
+ * Returns 0, or -1 on capacity overflow.                                  */
+static int32_t s2_split_dirs(uint32_t *ops, int32_t n_win)
+{
+    int32_t i, p, n_rd = 0, n_wr = 0;
+
+    (void)n_win;
+    for (p = 0; p < si_n_passes; p++) {
+        si_rd_beg[p] = n_rd;
+        si_wr_beg[p] = n_wr;
+        for (i = si_pass_start[p]; i < si_pass_end[p]; i++) {
+            uint32_t w = ops[i];
+            if (w & OP_ST) {
+                if (n_wr >= SI_MAX_WRITES) {
+                    si_err = STRIDE_ERR_CAPACITY;
+                    return -1;
+                }
+                si_wr_tmp[n_wr++] = w & OP_ADDR;
+            } else {
+                ops[n_rd++] = w & OP_ADDR;     /* n_rd <= i: safe in place */
+            }
+        }
+        si_rd_end[p] = n_rd;
+        si_wr_end[p] = n_wr;
+    }
+    for (i = 0; i < n_wr; i++)
+        ops[n_rd + i] = si_wr_tmp[i];
+    si_n_rd = n_rd;
+    si_n_wr = n_wr;
+    return 0;
+}
+
+/* Address-range slice of ONE direction's stream over arr[i0..i1), temporal
+ * order, into the shared scratch si_T. Direction filtering already happened
+ * in s2_split_dirs. Returns the count, or -1 on overflow.                 */
+static int32_t s2_extract(const uint32_t *arr, int32_t i0, int32_t i1,
+                          uint32_t lo, uint32_t hi)
 {
     int32_t i, n = 0;
     for (i = i0; i < i1; i++) {
-        uint32_t w = ops[i], a;
-        if ((w & OP_ST) != want_st)
-            continue;
-        a = w & OP_ADDR;
+        uint32_t a = arr[i];
         if (a >= lo && a < hi) {
             if (n >= SI_MAX_STREAM) { si_err = STRIDE_ERR_CAPACITY; return -1; }
             si_T[n++] = a;
@@ -466,7 +526,20 @@ static int32_t s2_extract(const uint32_t *ops, int32_t i0, int32_t i1,
     return n;
 }
 
-/* Stage-3 fit + two-directional set guard over bitmaps (s2_fit_check).    */
+/* Stage-3 fit + two-directional SET guard over bitmaps (s2_fit_check).
+ *
+ * The guard is deliberately set-based, not sequence-based — load-bearing, not
+ * an oversight (optimisation E tried an ordered comparison here and had to be
+ * reverted, 2026-07-14). Stage 2 verifies over the WHOLE window, both passes
+ * concatenated, and asks only *"do these transactions belong to one affine
+ * array?"* — a footprint question. A single array re-read in a later pass in a
+ * DIFFERENT order (atax/mvt A: row-major in pass 1, column-major in pass 2) is
+ * set-equal to one array's footprint but NOT sequence-equal to any one walk;
+ * set-equality correctly accepts it as one region, and the correct per-pass
+ * descriptors are recovered separately at stages 3-6 on each pass's slice.
+ * Sequence equality is the right check at STAGE 6 (per pass, per slot, one
+ * traversal, FIFO-order-sensitive — 06_reconstruction_check.md), the wrong
+ * check here.                                                               */
 static int32_t s2_fit_check(const uint32_t *T, int32_t n, uint32_t lo, uint32_t hi)
 {
     sdesc_t  d;
@@ -513,7 +586,8 @@ static int32_t s2_fit_check(const uint32_t *T, int32_t n, uint32_t lo, uint32_t 
     return 1;
 }
 
-static void s2_verify(const uint32_t *ops, int32_t n_ops,
+static void s2_verify(const uint32_t *rd, int32_t n_rd,
+                      const uint32_t *wr, int32_t n_wr,
                       uint32_t lo, uint32_t hi, s2verdict_t *v)
 {
     int32_t  fitted[2] = {0, 0};
@@ -525,7 +599,8 @@ static void s2_verify(const uint32_t *ops, int32_t n_ops,
     v->n_tot = 0;
     v->n_fit = 0;
     for (want = 0; want <= 1; want++) {
-        int32_t n = s2_extract(ops, 0, n_ops, lo, hi, (uint32_t)want);
+        int32_t n = want ? s2_extract(wr, 0, n_wr, lo, hi)
+                         : s2_extract(rd, 0, n_rd, lo, hi);
         if (n < 0) { v->ok = 0; return; }          /* capacity abort */
         v->n_tot += n;
         if (n < MIN_FIT)
@@ -581,17 +656,16 @@ static void s2_cand_insert(uint32_t *cand, int32_t *n_cand, uint32_t c)
 /* Repairs one region into verified sub-regions appended to out_lo/out_hi
  * (count in *out_n). Returns the part count, or -1 (abort). Static
  * per-depth frames; recursion bounded by MAX_SPLIT_DEPTH.                 */
-static int32_t s2_repair(const uint32_t *ops, int32_t n_ops,
+static int32_t s2_repair(const uint32_t *rd, int32_t n_rd,
+                         const uint32_t *wr, int32_t n_wr,
                          uint32_t lo, uint32_t hi,
                          const s2map_t *m, int32_t ridx, int32_t depth,
                          uint32_t *out_lo, uint32_t *out_hi, int32_t *out_n)
 {
     s2verdict_t *v = &si_fr[depth].v;
-    int32_t     s, i, k, phase;
-    int32_t     prev[2] = {-1, -1};    /* per-direction last address seen */
-    uint32_t    prev_a[2] = {0, 0};
+    int32_t     s, i, k, phase, dir;
 
-    s2_verify(ops, n_ops, lo, hi, v);
+    s2_verify(rd, n_rd, wr, n_wr, lo, hi, v);
     if (si_err)
         return -1;
     if (v->ok) {
@@ -607,10 +681,10 @@ static int32_t s2_repair(const uint32_t *ops, int32_t n_ops,
         uint32_t c = (uint32_t)v->cut;
         int32_t  r1, r2;
         si_fr[depth].t_n = 0;
-        r1 = s2_repair(ops, n_ops, lo, c, m, ridx, depth + 1,
+        r1 = s2_repair(rd, n_rd, wr, n_wr, lo, c, m, ridx, depth + 1,
                        si_fr[depth].t_lo, si_fr[depth].t_hi, &si_fr[depth].t_n);
         if (r1 >= 0) {
-            r2 = s2_repair(ops, n_ops, c, hi, m, ridx, depth + 1,
+            r2 = s2_repair(rd, n_rd, wr, n_wr, c, hi, m, ridx, depth + 1,
                            si_fr[depth].t_lo, si_fr[depth].t_hi,
                            &si_fr[depth].t_n);
             if (r2 >= 0) {
@@ -663,16 +737,26 @@ static int32_t s2_repair(const uint32_t *ops, int32_t n_ops,
             s2_cand_insert(si_fr[depth].cand, &si_fr[depth].n_cand,
                            m->stitch_addr[s]);
     }
-    for (i = 0; i < n_ops; i++) {
-        uint32_t w = ops[i], a = w & OP_ADDR;
-        int32_t  dd;
-        if (a < lo || a >= hi)
-            continue;
-        dd = (int32_t)(w & OP_ST);
-        if (prev[dd] >= 0 && lo < a && a < hi && a < prev_a[dd])
-            s2_cand_insert(si_fr[depth].cand, &si_fr[depth].n_cand, a);
-        prev[dd] = 1;
-        prev_a[dd] = a;
+    /* Wrap targets, per direction. Each direction is now its own array, so the
+     * per-direction `prev` is one scalar per scan instead of an indexed pair.
+     * The detected backward-jump set is identical: the split is stable, so each
+     * block preserves that direction's temporal order. Insertion order into
+     * cand[] differs, which is immaterial — s2_cand_insert keeps it
+     * descending-unique.                                                     */
+    for (dir = 0; dir <= 1; dir++) {
+        const uint32_t *arr = dir ? wr : rd;
+        int32_t         n   = dir ? n_wr : n_rd;
+        int32_t         have_prev = 0;
+        uint32_t        prev_a = 0;
+        for (i = 0; i < n; i++) {
+            uint32_t a = arr[i];
+            if (a < lo || a >= hi)
+                continue;
+            if (have_prev && lo < a && a < prev_a)
+                s2_cand_insert(si_fr[depth].cand, &si_fr[depth].n_cand, a);
+            have_prev = 1;
+            prev_a = a;
+        }
     }
     for (phase = 0; phase <= 1; phase++) {
         int32_t n_seq = (phase == 0) ? si_fr[depth].n_fpc : si_fr[depth].n_cand;
@@ -690,13 +774,13 @@ static int32_t s2_repair(const uint32_t *ops, int32_t n_ops,
             }
             if (!(lo < c && c < hi))
                 continue;
-            s2_verify(ops, n_ops, lo, c, lv);
+            s2_verify(rd, n_rd, wr, n_wr, lo, c, lv);
             if (si_err)
                 return -1;
             if (lv->n_tot == 0 || !lv->ok)
                 continue;
             si_fr[depth].t_n = 0;
-            r = s2_repair(ops, n_ops, c, hi, m, ridx, depth + 1,
+            r = s2_repair(rd, n_rd, wr, n_wr, c, hi, m, ridx, depth + 1,
                           si_fr[depth].t_lo, si_fr[depth].t_hi,
                           &si_fr[depth].t_n);
             if (r >= 0) {
@@ -720,7 +804,8 @@ static int32_t s2_repair(const uint32_t *ops, int32_t n_ops,
 
 /* Canonicalise: re-merge adjacent parts whose combined traffic verifies as
  * one region (s2_merge). In-place with explicit shifting.                 */
-static int32_t s2_merge(const uint32_t *ops, int32_t n_ops,
+static int32_t s2_merge(const uint32_t *rd, int32_t n_rd,
+                        const uint32_t *wr, int32_t n_wr,
                         uint32_t *p_lo, uint32_t *p_hi, int32_t n_parts)
 {
     int32_t changed = 1;
@@ -729,7 +814,7 @@ static int32_t s2_merge(const uint32_t *ops, int32_t n_ops,
         changed = 0;
         while (i < n_parts - 1) {
             s2verdict_t v;
-            s2_verify(ops, n_ops, p_lo[i], p_hi[i + 1], &v);
+            s2_verify(rd, n_rd, wr, n_wr, p_lo[i], p_hi[i + 1], &v);
             if (si_err)
                 return n_parts;
             if (v.ok) {
@@ -892,11 +977,21 @@ static uint32_t stride_run(uint32_t *ops, int32_t n_ops, uint32_t kernel_id,
                            volatile uint32_t *dst, int32_t *out_words)
 {
     int32_t n_win, r, p, k, w;
+    const uint32_t *rdv, *wrv;         /* direction views into ops (opt. A) */
 
     si_err = 0;
     n_win = s1_preprocess(ops, n_ops);
     if (n_win < 0)
         return si_err ? si_err : STRIDE_ERR_S1;
+
+    /* Optimisation A: direction-split the compacted window ONCE, in place.
+     * Afterwards ops[] holds bare addresses — reads in [0, si_n_rd), writes
+     * in [si_n_rd, si_n_rd+si_n_wr) — and every stage-2 scan walks one
+     * direction instead of testing the direction bit over the mixed window. */
+    if (s2_split_dirs(ops, n_win) < 0)
+        return si_err;
+    rdv = ops;
+    wrv = ops + si_n_rd;
 
     /* stage 2: map from pre-window; verify/repair on the full window */
     if (s2_phase_a(si_pre, si_n_pre, &si_map) < 0)
@@ -905,19 +1000,21 @@ static uint32_t stride_run(uint32_t *ops, int32_t n_ops, uint32_t kernel_id,
     for (r = 0; r < si_map.n; r++) {
         int32_t touched = 0, n_parts = 0;
         int32_t i;
-        for (i = 0; i < n_win; i++) {
-            uint32_t a = ops[i] & OP_ADDR;
-            if (si_map.lo[r] <= a && a < si_map.hi[r]) { touched = 1; break; }
+        for (i = 0; i < n_win && !touched; i++) {
+            uint32_t a = ops[i];       /* reads then writes: one flat sweep */
+            if (si_map.lo[r] <= a && a < si_map.hi[r]) touched = 1;
         }
         if (!touched)
             continue;                  /* init-only map entry, unused */
         n_parts = 0;
-        k = s2_repair(ops, n_win, si_map.lo[r], si_map.hi[r], &si_map, r, 0,
+        k = s2_repair(rdv, si_n_rd, wrv, si_n_wr,
+                      si_map.lo[r], si_map.hi[r], &si_map, r, 0,
                       si_p_lo, si_p_hi, &n_parts);
         if (k < 0)
             return si_err ? si_err : STRIDE_ERR_S2_REPAIR;
         if (n_parts > 1) {
-            n_parts = s2_merge(ops, n_win, si_p_lo, si_p_hi, n_parts);
+            n_parts = s2_merge(rdv, si_n_rd, wrv, si_n_wr,
+                               si_p_lo, si_p_hi, n_parts);
             if (si_err)
                 return si_err;
         }
@@ -937,7 +1034,10 @@ static uint32_t stride_run(uint32_t *ops, int32_t n_ops, uint32_t kernel_id,
     dst[w++] = kernel_id;
     dst[w++] = (uint32_t)si_n_passes;
     for (p = 0; p < si_n_passes; p++) {
-        int32_t ps = si_pass_start[p], pe = si_pass_end[p];
+        /* this pass's slice of each direction block (opt. A: the split is
+         * stable, so a pass is a contiguous range in each) */
+        int32_t rb = si_rd_beg[p], re = si_rd_end[p];
+        int32_t wb = si_wr_beg[p], we = si_wr_end[p];
         int32_t f, want, sel_in0, sel_in1, sel_out0;
         uint32_t mask;
         int32_t sel_idx[3];
@@ -947,9 +1047,9 @@ static uint32_t stride_run(uint32_t *ops, int32_t n_ops, uint32_t kernel_id,
         for (f = 0; f < si_fin_n; f++) {
             for (want = 0; want <= 1; want++) {
                 sdesc_t d;
-                int32_t n = s2_extract(ops, ps, pe,
-                                       si_fin_lo[f], si_fin_hi[f],
-                                       (uint32_t)want);
+                int32_t n = want
+                    ? s2_extract(wrv, wb, we, si_fin_lo[f], si_fin_hi[f])
+                    : s2_extract(rdv, rb, re, si_fin_lo[f], si_fin_hi[f]);
                 if (n < 0)
                     return si_err;
                 if (n < MIN_FIT)
@@ -997,7 +1097,8 @@ static uint32_t stride_run(uint32_t *ops, int32_t n_ops, uint32_t kernel_id,
             if (sel_idx[k] < 0)
                 continue;
             c = (k == 2) ? &si_wc[sel_idx[k]] : &si_rc[sel_idx[k]];
-            n = s2_extract(ops, ps, pe, c->lo, c->hi, c->want);
+            n = c->want ? s2_extract(wrv, wb, we, c->lo, c->hi)
+                        : s2_extract(rdv, rb, re, c->lo, c->hi);
             if (n < 0)
                 return si_err;
             if (s6_check(&c->d, si_T, n) >= 0)
