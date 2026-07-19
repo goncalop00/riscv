@@ -7,13 +7,16 @@
  * Per enabled kernel: runs up to four variants and records BENCH_RESULTS
  * slots that tb_pulp.sv prints after exit:
  *   _0001  baseline      — regular ld/sw, no SE
- *   _0002  SE-pop        — stream.pop from in{0,1} + regular sw for output
- *   _0003  SE-pop+pw     — stream.pop for input + stream.push for output
- *   _0004  probe variant — dual-stream decomposition experiment:
- *                          mvt: SE-push-single (in0 only, plain load on second input)
- *                          gemm/2mm/atax: SE-push-dual (NEW in1 + existing in0/out0)
- *                          (committed 2026-06-12, see 01-ToDo/06-12 dual-stream
- *                          predictions.md for hypothesis and predicted ranges)
+ *   _0002  SE-pop        — stream.pop from in0 + regular sw for output
+ *   _0003  SE-pop+pw     — stream.pop from in0 + stream.push for output
+ *   _0004  dual-stream   — adds in1 (second read stream) on top of _0003:
+ *                          gemm/2mm: plane-reuse of the second operand;
+ *                          atax/mvt: vector-reuse of the broadcast operand.
+ *                          (original dual-stream committed 2026-06-12, see
+ *                          01-ToDo/06-12 dual-stream predictions.md; mvt
+ *                          restructured 2026-07-18 so its Read (_0002) is a
+ *                          single stream like the other kernels and the second
+ *                          operand moves to the Dual variant _0004.)
  *
  * Bug B (concurrent pop+push hang) was verified resolved 2026-05-22 by
  * se_smoke.c Phases K and L. Write-FSM partial-burst flush (eng_done_i)
@@ -62,7 +65,7 @@
 #else
 #define BENCH_DO_PW  0
 #endif
-/* PWS = probe variant (single-stream for mvt, dual-stream for others). Gated
+/* PWS = dual-stream variant (adds the second read stream on in1). Gated
  * separately so it can be trace-isolated like the other variants. */
 #if defined(BENCH_VARIANT_ALL) || defined(BENCH_VARIANT_PWS_ONLY)
 #define BENCH_DO_PWS 1
@@ -591,50 +594,49 @@ static void mvt_baseline(void)
     STRIDE_MARK_KERNEL_END();
 }
 
-/* Pass 1: in0=A row-major, in1=y1 reused per row. */
+/* Pass 1 (Read variant): in0=A row-major SINGLE stream; y1[j] via plain load,
+ * output x1 via plain sw. The broadcast vector y stays on the core's lw so the
+ * Read column isolates a single read stream (latency win on the dominant A
+ * loads), uniform with the other kernels; y's in1 vector-reuse moves to the
+ * Dual variant (mvt_se_pass1_pw). */
 static int mvt_se_pass1(void)
 {
     cfg_in0((uint32_t)mvt_A, 2,
             MVT_N, MVT_N, 0,        4, MVT_N * 4, 0,    1, 1, MAX_DIM);
-    cfg_in1((uint32_t)mvt_y1, 2,
-            MVT_N, MVT_N, 0,        4, 0, 0,            1, 1, 1);
-    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1);
-    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_START);
+    se_wr(SE_CTRL, CTRL_CFG_IN0);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_START);
 
-    f2u_t a, y;
+    f2u_t a;
     for (int i = 0; i < MVT_N; i++) {
         float sum = 0.0f;
         for (int j = 0; j < MVT_N; j++) {
             STREAM_POP_0(a.u);
-            STREAM_POP_1(y.u);
-            sum += a.f * y.f;
+            sum += a.f * mvt_y1[j];
         }
         mvt_x1[i] += sum;
     }
-    return wait_done(STATUS_DONE_IN0 | STATUS_DONE_IN1);
+    return wait_done(STATUS_DONE_IN0);
 }
 
-/* Pass 2: in0=A column-major (Aᵀ), in1=y2 reused per column. */
+/* Pass 2 (Read variant): in0=A column-major (Aᵀ) SINGLE stream; y2[j] via
+ * plain load, output x2 via plain sw. See mvt_se_pass1. */
 static int mvt_se_pass2(void)
 {
     cfg_in0((uint32_t)mvt_A, 2,
             MVT_N, MVT_N, 0,        MVT_N * 4, 4, 0,    1, 1, MAX_DIM);
-    cfg_in1((uint32_t)mvt_y2, 2,
-            MVT_N, MVT_N, 0,        4, 0, 0,            1, 1, 1);
-    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1);
-    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_CFG_IN1 | CTRL_START);
+    se_wr(SE_CTRL, CTRL_CFG_IN0);
+    se_wr(SE_CTRL, CTRL_CFG_IN0 | CTRL_START);
 
-    f2u_t a, y;
+    f2u_t a;
     for (int i = 0; i < MVT_N; i++) {
         float sum = 0.0f;
         for (int j = 0; j < MVT_N; j++) {
             STREAM_POP_0(a.u);
-            STREAM_POP_1(y.u);
-            sum += a.f * y.f;
+            sum += a.f * mvt_y2[j];
         }
         mvt_x2[i] += sum;
     }
-    return wait_done(STATUS_DONE_IN0 | STATUS_DONE_IN1);
+    return wait_done(STATUS_DONE_IN0);
 }
 
 static int mvt_se(void)
@@ -644,10 +646,12 @@ static int mvt_se(void)
     return 0;
 }
 
-/* SE-read+write variants: add out0 = x1/x2 (40 elements, 10 bursts of 4).
- * x1/x2 are accumulated; we read the prior value with a regular load
- * before pushing the updated value — no read-after-write hazard since
- * iteration i only touches x[i] (push for i-1 doesn't affect read of x[i]).*/
+/* Dual variant passes (in0=A + in1=y vector-reuse + out0=x push): the full
+ * three-stream configuration, mvt's deployed best. SE-read+write mechanics:
+ * add out0 = x1/x2 (40 elements, 10 bursts of 4). x1/x2 are accumulated; we
+ * read the prior value with a regular load before pushing the updated value —
+ * no read-after-write hazard since iteration i only touches x[i] (push for
+ * i-1 doesn't affect read of x[i]).*/
 static int mvt_se_pass1_pw(void)
 {
 #ifdef STRIDE_CLOSED_LOOP
@@ -721,15 +725,16 @@ static int mvt_se_pw(void)
 }
 
 /* ---------------------------------------------------------------------------
- * SE-push-SINGLE variants (probe, 2026-06-12).
+ * SE-push-SINGLE variants — mvt's Write variant (single read stream + push).
  *
- * Same as mvt_se_pass{1,2}_pw but with in1 disabled — y1[j]/y2[j] are loaded
- * via plain ld instead of stream.pop. Tests whether mvt's measured surplus
- * over the analytical asymptote depends on dual-stream input.
+ * in0=A streamed, out0=x pushed, y1[j]/y2[j] via plain load (in1 disabled).
+ * This is the WRITE step of mvt's cumulative decomposition: it adds the
+ * output-push stream on top of the single-stream Read while the broadcast
+ * vector y still stays on the core's lw. The second read stream (in1=y with
+ * vector-reuse) is added on top of this in the Dual variant (mvt_se_pw).
  *
- * Expected: drops from 2.61–2.78× SE-push down to the 1.55–1.75× band of
- * single-stream kernels (gemm/2mm). If it does, the dual-stream mechanism
- * is the cause of mvt's surplus. If it stays high, look elsewhere.
+ * (Originally a single-stream decomposition probe, 2026-06-12; promoted to the
+ * Write variant 2026-07-18 when mvt's Read was made single-stream.)
  * --------------------------------------------------------------------------- */
 static int mvt_se_pass1_pw_single(void)
 {
@@ -813,7 +818,7 @@ static void do_mvt(void)
 #if BENCH_DO_PW
     mvt_init();
     c0 = bench_cycle(); i0 = bench_instret();
-    int err_pw = mvt_se_pw();
+    int err_pw = mvt_se_pw_single();   /* Write: single read stream (in0=A) + output push */
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0x6D710003u | (err_pw << 28), c1 - c0, i1 - i0);
 #if defined(BENCH_VARIANT_ALL)
@@ -824,7 +829,7 @@ static void do_mvt(void)
 #if BENCH_DO_PWS
     mvt_init();
     c0 = bench_cycle(); i0 = bench_instret();
-    int err_pws = mvt_se_pw_single();
+    int err_pws = mvt_se_pw();   /* Dual: second read stream (in1=y, vector-reuse) + push */
     c1 = bench_cycle(); i1 = bench_instret();
     bench_record(0x6D710004u | (err_pws << 28), c1 - c0, i1 - i0);
 #if defined(BENCH_VARIANT_ALL)
